@@ -875,6 +875,11 @@ fn resolve_expected_images(project_id: i64) -> Option<i64> {
     merge_expected_images(project_override, setting_string("expected_images_per_round").as_deref())
 }
 
+/** 每轮参考图抽取数量 = 预期张数；预期未启用（全局留空）时沿用默认 5 张 */
+fn reference_pick_count(expected_images: Option<i64>) -> i64 {
+    expected_images.unwrap_or(DEFAULT_EXPECTED_IMAGES_PER_ROUND)
+}
+
 /** 默认执行模式：`step` 表示每轮完成后暂停，等待用户手动「继续执行」；其余为 `auto` */
 fn setting_execution_mode() -> String {
     get_connection()
@@ -1660,7 +1665,10 @@ async fn run_single_round(
     // 每轮开始重新读取提示词，本轮内固定
     let prompt = read_prompt(project_root, prompt_path);
 
-    // 3. selecting_images：扫描参考图 + 文件夹独立抽取 5 张
+    // 本轮预期生成张数（同时决定参考图抽取数量）：项目覆盖 > 全局默认 > 默认 5
+    let expected_images = resolve_expected_images(project_id);
+
+    // 3. selecting_images：扫描参考图 + 文件夹独立抽取（数量与预期张数一致）
     // 超时/网络类失败可自动重试（页面扫描是安全操作，不触碰生图提交）；其他失败原样落地
     let max_retries = read_max_retries();
     let state_dir = app_data_dir()
@@ -1690,7 +1698,7 @@ async fn run_single_round(
             "round_number": round_number,
             "state_dir": state_dir.to_string_lossy(),
             "units_file": units_file.to_string_lossy(),
-            "count": 5,
+            "count": reference_pick_count(expected_images),
         });
         if let Err(e) = scheduler.send_sidecar_cmd(scan_cmd) {
             scan_attempts += 1;
@@ -1774,8 +1782,7 @@ async fn run_single_round(
         eprintln!("[调度器] 写入 references.json 失败: {}", e);
     }
 
-    // 本轮预期生成张数：项目覆盖 > 全局默认 > 默认 5；写入轮次记录并传给 sidecar
-    let expected_images = resolve_expected_images(project_id);
+    // 本轮预期生成张数：项目覆盖 > 全局默认 > 默认 5；写入轮次记录并传给 sidecar（张数已在扫描前解析）
 
     // 创建本轮记录（使用新输出目录命名）
     let round_id = {
@@ -2988,6 +2995,15 @@ mod tests {
         assert_eq!(merge_expected_images(None, None), Some(DEFAULT_EXPECTED_IMAGES_PER_ROUND));
         // 上限钳制
         assert_eq!(merge_expected_images(None, Some("99")), Some(MAX_EXPECTED_IMAGES_PER_ROUND));
+    }
+
+    #[test]
+    fn reference_pick_count_follows_expected_images() {
+        // 参考图每轮抽取数量与预期张数一致
+        assert_eq!(reference_pick_count(Some(3)), 3);
+        assert_eq!(reference_pick_count(Some(20)), 20);
+        // 预期未启用（全局留空）时沿用默认 5 张
+        assert_eq!(reference_pick_count(None), DEFAULT_EXPECTED_IMAGES_PER_ROUND);
     }
 
     #[test]

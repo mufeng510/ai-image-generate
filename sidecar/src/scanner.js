@@ -18,6 +18,7 @@
  *     7. 同一轮优先不重复
  *     8. 如果所有不同图片总量不足 5 张，才允许重复抽取
  *   - 图片用 文件路径 + SHA-256 哈希 识别，修改后视为新版本
+ *   - 文件夹名带数字前缀（1-xxx、2-xxx…）时，按序号升序优先抽取
  */
 
 'use strict';
@@ -114,6 +115,23 @@ async function scanFolders(rootDir) {
   return Array.from(folders.values()).filter((f) => f.images.length > 0);
 }
 
+/** 名称前的数字序号（"1-上身效果" → 1）；没有数字前缀返回 null */
+function numericPrefix(name) {
+  const m = /^(\d+)(?:[\s._-]|$)/.exec(String(name || ''));
+  if (!m) return null;
+  const n = Number.parseInt(m[1], 10);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** 文件夹排序：带数字前缀的按序号升序（1-xxx、2-xxx、10-xxx…），其余保持扫描顺序排在后面 */
+function orderFolderUnits(units) {
+  const numbered = units
+    .filter((u) => numericPrefix(u.dirName) !== null)
+    .sort((a, b) => (numericPrefix(a.dirName) - numericPrefix(b.dirName)) || a.dirName.localeCompare(b.dirName));
+  const others = units.filter((u) => numericPrefix(u.dirName) === null);
+  return { numbered, others };
+}
+
 /** 抽取 5 张图片（基于 task.md 第五节规则） */
 async function selectImages(folders, count = 5, usedImagePaths = new Set()) {
   if (folders.length === 0) {
@@ -130,47 +148,45 @@ async function selectImages(folders, count = 5, usedImagePaths = new Set()) {
   const selected = [];
   const selectedPaths = new Set();
 
-  // 第 1-3 阶段：按文件夹优先抽取
+  // 第 1-3 阶段：按文件夹优先抽取；1-xxx、2-xxx… 这类编号文件夹按序号排在最前
+  const { numbered, others } = orderFolderUnits(folderUnits);
   const folderCount = folderUnits.length;
+  let phaseFolders;
 
   if (folderCount > count) {
-    // 阶段 4: 文件夹超过 5 个，随机选择其中 5 个
-    const selectedFolders = shuffle([...folderUnits]).slice(0, count);
-    for (const folder of selectedFolders) {
-      if (folder.images.length === 0) continue;
-      const img = pickRandom(folder.images, selectedPaths);
-      if (img) {
-        selected.push(img);
-        selectedPaths.add(img.path);
-      }
+    // 阶段 4: 文件夹超过 5 个，编号文件夹按序号优先，其余随机补满
+    phaseFolders = numbered.slice(0, count);
+    if (phaseFolders.length < count) {
+      phaseFolders = phaseFolders.concat(shuffle(others).slice(0, count - phaseFolders.length));
     }
   } else {
-    // 阶段 5: 文件夹少于等于 5 个，每个文件夹先随机抽取一张
-    for (const folder of folderUnits) {
-      if (folder.images.length === 0) continue;
-      const img = pickRandom(folder.images, selectedPaths);
-      if (img) {
-        selected.push(img);
-        selectedPaths.add(img.path);
-      }
+    // 阶段 5: 文件夹少于等于 5 个，每个文件夹先抽取一张（编号文件夹在前）
+    phaseFolders = [...numbered, ...others];
+  }
+  for (const folder of phaseFolders) {
+    if (folder.images.length === 0) continue;
+    const img = pickRandom(folder.images, selectedPaths);
+    if (img) {
+      selected.push(img);
+      selectedPaths.add(img.path);
     }
+  }
 
-    // 阶段 6: 从剩余未选图片中随机补足 5 张
-    if (selected.length < count) {
-      const remaining = [];
-      for (const folder of folderUnits) {
-        for (const img of folder.images) {
-          if (!selectedPaths.has(img.path)) {
-            remaining.push(img);
-          }
+  // 阶段 6: 从剩余未选图片中随机补足 5 张
+  if (selected.length < count) {
+    const remaining = [];
+    for (const folder of folderUnits) {
+      for (const img of folder.images) {
+        if (!selectedPaths.has(img.path)) {
+          remaining.push(img);
         }
       }
-      const need = count - selected.length;
-      const picked = pickRandomN(remaining, need, selectedPaths);
-      for (const img of picked) {
-        selected.push(img);
-        selectedPaths.add(img.path);
-      }
+    }
+    const need = count - selected.length;
+    const picked = pickRandomN(remaining, need, selectedPaths);
+    for (const img of picked) {
+      selected.push(img);
+      selectedPaths.add(img.path);
     }
   }
 

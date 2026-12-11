@@ -140,6 +140,33 @@ async function main() {
     });
   });
 
+  await test('selectImages: 1-xxx、2-xxx 编号文件夹按序号顺序抽取（10 排在 2 之后）', async () => {
+    await withFixture(async (root) => {
+      // 特意乱序创建，验证按序号而非目录顺序
+      for (const name of ['5-e', '1-a', '10-j', '3-c', '2-b', '4-d']) {
+        touchImage(root, path.join(name, 'img.png'));
+      }
+      const folders = await scanFolders(root);
+      const { selected } = await selectImages(folders, 5);
+      assertEqual(selected.length, 5, 'selected count');
+      assertEqual(selected.map((img) => img.dirName).join(','), '1-a,2-b,3-c,4-d,5-e', 'numeric folder order');
+    });
+  });
+
+  await test('selectImages: 编号文件夹优先于普通文件夹', async () => {
+    await withFixture(async (root) => {
+      touchImage(root, 'scene-x/x.png');
+      touchImage(root, '2-b/b.png');
+      touchImage(root, 'scene-y/y.png');
+      touchImage(root, '1-a/a.png');
+      const folders = await scanFolders(root);
+      const { selected } = await selectImages(folders, 5);
+      const names = selected.map((img) => img.dirName);
+      assertEqual(names.slice(0, 2).join(','), '1-a,2-b', 'numbered folders first in numeric order');
+      assertEqual(names.length, 5, 'selected count');
+    });
+  });
+
   await test('selectImages: 图片总数不足 5 时允许重复抽取', async () => {
     await withFixture(async (root) => {
       touchImage(root, 'only.png');
