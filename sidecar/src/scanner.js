@@ -19,6 +19,7 @@
  *     8. 如果所有不同图片总量不足 5 张，才允许重复抽取
  *   - 图片用 文件路径 + SHA-256 哈希 识别，修改后视为新版本
  *   - 文件夹名带数字前缀（1-xxx、2-xxx…）时，按序号升序优先抽取
+ *   - 某文件夹的图片都已用过时，为保证每个文件夹每轮都参与，允许复用该文件夹的图片
  */
 
 'use strict';
@@ -138,11 +139,12 @@ async function selectImages(folders, count = 5, usedImagePaths = new Set()) {
     return { selected: [], reason: 'no_folders' };
   }
 
-  // 过滤掉已用图片，构建每个文件夹的可用图片
+  // 过滤掉已用图片，构建每个文件夹的可用图片（images 保留全集，供文件夹覆盖不足时复用）
   const folderUnits = folders.map((f) => ({
     dir: f.dir,
     dirName: f.dirName,
-    images: f.images.filter((img) => !usedImagePaths.has(img.path)),
+    images: f.images,
+    available: f.images.filter((img) => !usedImagePaths.has(img.path)),
   }));
 
   const selected = [];
@@ -164,19 +166,21 @@ async function selectImages(folders, count = 5, usedImagePaths = new Set()) {
     phaseFolders = [...numbered, ...others];
   }
   for (const folder of phaseFolders) {
-    if (folder.images.length === 0) continue;
-    const img = pickRandom(folder.images, selectedPaths);
+    // 文件夹优先：先取未用过的图；该文件夹图片都已用过时复用其中一张，
+    // 保证 1-xxx、2-xxx… 每个文件夹每轮都参与，而不是让别的文件夹重复占位
+    let img = pickRandom(folder.available, selectedPaths);
+    if (!img) img = pickRandom(folder.images, selectedPaths);
     if (img) {
       selected.push(img);
       selectedPaths.add(img.path);
     }
   }
 
-  // 阶段 6: 从剩余未选图片中随机补足 5 张
+  // 阶段 6: 从剩余未用图片中随机补足 5 张
   if (selected.length < count) {
     const remaining = [];
     for (const folder of folderUnits) {
-      for (const img of folder.images) {
+      for (const img of folder.available) {
         if (!selectedPaths.has(img.path)) {
           remaining.push(img);
         }

@@ -167,6 +167,22 @@ async function main() {
     });
   });
 
+  await test('selectImages: 某文件夹图片都已用过时仍每文件夹一张（优先复用该文件夹）', async () => {
+    await withFixture(async (root) => {
+      for (let n = 1; n <= 5; n++) touchImage(root, `${n}-f${n}/img${n}.png`);
+      const folders = await scanFolders(root);
+      const folder2 = folders.find((f) => f.dirName === '2-f2');
+      const used = new Set([folder2.images[0].path]);
+      const { selected } = await selectImages(folders, 5, used);
+      assertEqual(selected.length, 5, 'selected count');
+      assertEqual(
+        selected.map((x) => x.dirName).join(','),
+        '1-f1,2-f2,3-f3,4-f4,5-f5',
+        'each folder once in numeric order'
+      );
+    });
+  });
+
   await test('selectImages: 图片总数不足 5 时允许重复抽取', async () => {
     await withFixture(async (root) => {
       touchImage(root, 'only.png');
