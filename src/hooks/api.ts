@@ -300,6 +300,14 @@ export async function projectExpectedImagesSet(id: number, value: number | null)
   return invoke('project_expected_images_set', { id, value })
 }
 
+export async function projectReferenceImagesGet(id: number): Promise<number | null> {
+  return invoke('project_reference_images_get', { id })
+}
+
+export async function projectReferenceImagesSet(id: number, value: number | null): Promise<number | null> {
+  return invoke('project_reference_images_set', { id, value })
+}
+
 export async function projectImport(name: string | null, root_path: string): Promise<Project> {
   return invoke('project_import', { name, root_path })
 }
@@ -441,8 +449,8 @@ export async function taskFolderDeleteImage(
   return invoke('task_folder_delete_image', { project_id: projectId, folder, round, file })
 }
 
-export async function taskCreate(project_id: number, account_id: number | null, rounds = 1): Promise<Task> {
-  return invoke('task_create', { project_id, account_id, rounds })
+export async function taskCreate(project_id: number, account_id: number | null, rounds = 1, folder: string | null = null): Promise<Task> {
+  return invoke('task_create', { project_id, account_id, rounds, folder })
 }
 
 export async function taskStart(id: number): Promise<void> {
@@ -549,4 +557,158 @@ export async function livePhotoGenerate(task_id: number): Promise<string> {
 /** 设置页测试：校验 AI Image Process 目录与默认输出目录 */
 export async function livePhotoProbe(): Promise<{ cli: string; output_dir: string }> {
   return invoke('live_photo_probe')
+}
+
+// ===== 文件夹工作流：参考文件夹 → 待筛选 → 成片库 → 实况批次 =====
+
+export interface FolderProfile {
+  prompt?: string | null
+  model?: string | null
+  ratio?: string | null
+  style?: string | null
+  reference_count?: number | null
+  expected_images?: number | null
+}
+
+export interface WorkFolder {
+  relative_path: string
+  path: string
+  in_references: boolean
+  reference_count: number
+  staging_count: number
+  library_count: number
+  profile: FolderProfile
+  active_task_id?: number | null
+}
+
+export interface StagingImage {
+  file: string
+  relative_path: string
+  path: string
+  size: number
+  modified?: string
+  round?: string
+}
+
+export interface StagingCompleteResult {
+  moved: number
+  library_dir: string
+}
+
+export interface LibraryFolder {
+  relative_path: string
+  path: string
+  image_count: number
+}
+
+export interface LibraryImage {
+  file: string
+  path: string
+  size: number
+  modified?: string
+}
+
+export interface AssembleResult {
+  batch_id: number
+  name: string
+  input_dir: string
+  groups: number
+  folder_count: number
+  total_images: number
+  max_groups: number
+  clamped: boolean
+}
+
+export interface Batch {
+  id: number
+  project_id: number
+  name: string
+  input_dir: string
+  output_dir?: string | null
+  status: string
+  groups: number
+  folder_count: number
+  total_images: number
+  success: number
+  failed: number
+  error?: string | null
+  originals_deleted?: number | null
+  created_at: string
+  finished_at?: string | null
+}
+
+/** 实况批次终态（对应后端 live-photo-finished 事件） */
+export interface BatchFinished {
+  batch_id: number
+  job_id: string
+  ok: boolean
+  success: number
+  failed: number
+  preflight_failed: boolean
+  preflight_error: string | null
+  output_dir: string | null
+  error?: string | null
+  originals_deleted?: number | null
+  originals_failed?: number | null
+  cleanup_note?: string | null
+}
+
+export async function projectWorkFolders(project_id: number): Promise<WorkFolder[]> {
+  return invoke('project_work_folders', { project_id })
+}
+
+export async function folderProfileSet(project_id: number, folder: string, profile: FolderProfile): Promise<FolderProfile> {
+  return invoke('folder_profile_set', { project_id, folder, profile })
+}
+
+export async function stagingImages(project_id: number, folder: string): Promise<StagingImage[]> {
+  return invoke('staging_images', { project_id, folder })
+}
+
+export async function stagingDeleteImage(project_id: number, folder: string, path: string): Promise<void> {
+  return invoke('staging_delete_image', { project_id, folder, path })
+}
+
+export async function stagingComplete(project_id: number, folder: string): Promise<StagingCompleteResult> {
+  return invoke('staging_complete', { project_id, folder })
+}
+
+export async function libraryFolders(project_id: number): Promise<LibraryFolder[]> {
+  return invoke('library_folders', { project_id })
+}
+
+export async function libraryImages(project_id: number, folder: string): Promise<LibraryImage[]> {
+  return invoke('library_images', { project_id, folder })
+}
+
+export async function libraryDeleteImage(project_id: number, folder: string, path: string): Promise<void> {
+  return invoke('library_delete_image', { project_id, folder, path })
+}
+
+export async function livePhotoAssemble(project_id: number, folders: string[], groups: number): Promise<AssembleResult> {
+  return invoke('live_photo_assemble', { project_id, folders, groups })
+}
+
+export async function livePhotoBatches(project_id: number): Promise<Batch[]> {
+  return invoke('live_photo_batches', { project_id })
+}
+
+export async function livePhotoBatchOpen(batch_id: number): Promise<void> {
+  return invoke('live_photo_batch_open', { batch_id })
+}
+
+export async function livePhotoBatchGenerate(batch_id: number): Promise<string> {
+  return invoke('live_photo_batch_generate', { batch_id })
+}
+
+/** 参考文件夹改名后，把旧路径下的配置/待筛选/成片库合并到新文件夹（只移动，不删除图片） */
+export interface FolderMigrateResult {
+  moved_staging: number
+  moved_library: number
+  profile_migrated: boolean
+  records_updated: number
+}
+
+export async function folderDataMigrate(project_id: number, from: string, to: string): Promise<FolderMigrateResult> {
+  return invoke('folder_data_migrate', { project_id, from, to })
 }

@@ -880,6 +880,39 @@ fn reference_pick_count(expected_images: Option<i64>) -> i64 {
     expected_images.unwrap_or(DEFAULT_EXPECTED_IMAGES_PER_ROUND)
 }
 
+/// 纯函数：参考图抽取数量优先级：文件夹 > 项目 > 全局 > 预期张数（旧行为）。
+fn merge_reference_count(
+    folder: Option<i64>,
+    project: Option<i64>,
+    global: Option<i64>,
+    expected_images: Option<i64>,
+) -> i64 {
+    [folder, project, global]
+        .into_iter()
+        .flatten()
+        .find(|n| *n >= 1)
+        .unwrap_or_else(|| reference_pick_count(expected_images))
+}
+
+/// 解析本轮参考图抽取数量（folder_profiles.json > projects > app_settings）。
+fn resolve_reference_pick_count(
+    project_id: i64,
+    expected_images: Option<i64>,
+    profile: &crate::workspace::FolderProfile,
+) -> i64 {
+    let project_value: Option<i64> = get_connection().ok().and_then(|conn| {
+        conn.query_row(
+            "SELECT reference_images_per_round FROM projects WHERE id = ?1",
+            [project_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
+    });
+    let global_value = setting_string("reference_images_per_round").and_then(|s| s.trim().parse::<i64>().ok());
+    merge_reference_count(profile.reference_count, project_value, global_value, expected_images)
+}
+
 /** 默认执行模式：`step` 表示每轮完成后暂停，等待用户手动「继续执行」；其余为 `auto` */
 fn setting_execution_mode() -> String {
     get_connection()
@@ -1265,6 +1298,83 @@ fn pick_scan_root(project_root: &std::path::Path) -> std::path::PathBuf {
     } else {
         project_root.to_path_buf()
     }
+}
+
+/** 文件夹工作流：任务绑定的参考文件夹（相对 references）；旧任务为 None */
+fn load_folder_scope(tid: i64) -> Option<String> {
+    get_connection()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row("SELECT folder_path FROM tasks WHERE id = ?1", [tid], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .ok()
+            .flatten()
+        })
+        .map(|s| s.trim().replace('\\', "/"))
+        .filter(|s| !s.is_empty())
+}
+
+fn rel_to_native(rel: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+}
+
+/**
+ * 解析本轮有效的图像生成参数：
+ *   文件夹配置 > 项目级覆盖（projects.gen_params_json）> 全局默认（app_settings）。
+ * 文件夹配置为空时与旧行为完全一致。
+ */
+fn resolve_gen_params_for_folder(
+    project_id: i64,
+    project_root: &std::path::Path,
+    folder: Option<&str>,
+) -> Option<serde_json::Value> {
+    let global_model = setting_string("gen_model");
+    let global_ratio = setting_string("gen_ratio");
+    let global_style = setting_string("gen_style");
+
+    let project_json: Option<String> = get_connection().ok().and_then(|conn| {
+        conn.query_row(
+            "SELECT gen_params_json FROM projects WHERE id = ?1",
+            [project_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+    });
+
+    let effective = match folder {
+        Some(rel) => {
+            let profile = crate::workspace::folder_profile(project_root, rel);
+            if profile.model.is_none() && profile.ratio.is_none() && profile.style.is_none() {
+                project_json
+            } else {
+                let mut base: serde_json::Value = project_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .filter(|v: &serde_json::Value| v.is_object())
+                    .unwrap_or_else(|| serde_json::json!({}));
+                if let Some(v) = profile.model {
+                    base["model"] = serde_json::json!(v);
+                }
+                if let Some(v) = profile.ratio {
+                    base["ratio"] = serde_json::json!(v);
+                }
+                if let Some(v) = profile.style {
+                    base["style"] = serde_json::json!(v);
+                }
+                Some(base.to_string())
+            }
+        }
+        None => project_json,
+    };
+
+    merge_gen_params(
+        effective.as_deref(),
+        global_model,
+        global_ratio,
+        global_style,
+    )
 }
 
 /** 处理一次下载结果：与 pending 按顺序一一对应（sidecar 按请求顺序返回）。
@@ -1662,18 +1772,45 @@ async fn run_single_round(
     prompt_path: Option<&str>,
     round_number: i64,
 ) -> Result<i64, ()> {
-    // 每轮开始重新读取提示词，本轮内固定
-    let prompt = read_prompt(project_root, prompt_path);
+    // 每轮开始重新读取提示词，本轮内固定。
+    // 文件夹工作流优先使用该文件夹自己的提示词（folder_profiles.json），否则用项目提示词。
+    let folder_scope = load_folder_scope(tid);
+    let folder_profile = folder_scope
+        .as_deref()
+        .map(|rel| crate::workspace::folder_profile(project_root, rel))
+        .unwrap_or_default();
+    let prompt = match folder_profile
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => p.to_string(),
+        None => read_prompt(project_root, prompt_path),
+    };
 
-    // 本轮预期生成张数（同时决定参考图抽取数量）：项目覆盖 > 全局默认 > 默认 5
-    let expected_images = resolve_expected_images(project_id);
+    // 本轮预期生成张数（同时决定参考图抽取数量）：文件夹配置 > 项目覆盖 > 全局默认 > 默认 5
+    let expected_images = match folder_profile.expected_images {
+        Some(n) if n >= 1 => Some(n),
+        _ => resolve_expected_images(project_id),
+    };
 
     // 3. selecting_images：扫描参考图 + 文件夹独立抽取（数量与预期张数一致）
     // 超时/网络类失败可自动重试（页面扫描是安全操作，不触碰生图提交）；其他失败原样落地
     let max_retries = read_max_retries();
-    let state_dir = app_data_dir()
-        .map(|d| d.join("pool").join(format!("project_{}", project_id)))
-        .unwrap_or_else(|_| project_root.join(".doubao"));
+    let state_dir = match &folder_scope {
+        // 文件夹工作流：每个参考文件夹一个独立轮转池，互不影响
+        Some(rel) => app_data_dir()
+            .map(|d| {
+                d.join("pool")
+                    .join(format!("project_{}", project_id))
+                    .join(format!("folder_{}", sanitize_dir_component(rel)))
+            })
+            .unwrap_or_else(|_| project_root.join(".doubao")),
+        None => app_data_dir()
+            .map(|d| d.join("pool").join(format!("project_{}", project_id)))
+            .unwrap_or_else(|_| project_root.join(".doubao")),
+    };
     let units_file = state_dir.join(format!("round_{}.units.json", round_number));
     let mut scan_attempts = 0i64;
     let scan_res = loop {
@@ -1689,7 +1826,11 @@ async fn run_single_round(
         }
         eprintln!("[调度器] 发送 scan_images 命令…");
         let scan_request_id = new_request_id();
-        let scan_root = pick_scan_root(project_root);
+        let scan_root = match &folder_scope {
+            Some(rel) => project_root.join("references").join(rel_to_native(rel)),
+            None => pick_scan_root(project_root),
+        };
+        let pick_count = resolve_reference_pick_count(project_id, expected_images, &folder_profile);
         let scan_cmd = serde_json::json!({
             "cmd": "scan_images",
             "task_id": tid,
@@ -1698,7 +1839,9 @@ async fn run_single_round(
             "round_number": round_number,
             "state_dir": state_dir.to_string_lossy(),
             "units_file": units_file.to_string_lossy(),
-            "count": reference_pick_count(expected_images),
+            "count": pick_count,
+            // 文件夹工作流：只扫该文件夹自己的直接图片，不把子文件夹当成新的抽取单元
+            "direct_only": folder_scope.is_some(),
         });
         if let Err(e) = scheduler.send_sidecar_cmd(scan_cmd) {
             scan_attempts += 1;
@@ -1767,8 +1910,17 @@ async fn run_single_round(
         }
     }
 
-    // 本轮输出目录（任务专属目录 output/<任务名>/ 之下，每轮一个毫秒时间戳子目录）+ 元数据文件（prompt.txt / references.json）
-    let task_output_root = task_output_dir(&project_root.join("output"), &load_task_folder(tid));
+    // 本轮输出目录：
+    //   - 文件夹工作流：output/待筛选/<参考文件夹>/<任务子目录>/<毫秒时间戳>/
+    //   - 旧流程：output/<任务文件夹>/<毫秒时间戳>/
+    let task_output_root = match &folder_scope {
+        Some(rel) => project_root
+            .join("output")
+            .join(crate::workspace::STAGING_DIR)
+            .join(rel_to_native(rel))
+            .join(load_task_folder(tid)),
+        None => task_output_dir(&project_root.join("output"), &load_task_folder(tid)),
+    };
     let output_dir = allocate_round_dir(&task_output_root);
     if let Err(e) = std::fs::create_dir_all(&output_dir) {
         set_task_status(app, tid, "failed", &format!("创建输出目录失败: {}", e));
@@ -1834,9 +1986,14 @@ async fn run_single_round(
     if let Some(n) = expected_images {
         gen_cmd["expected_images"] = serde_json::Value::from(n);
     }
-    if let Some(params) = resolve_gen_params(project_id) {
+    if let Some(params) = resolve_gen_params_for_folder(project_id, project_root, folder_scope.as_deref()) {
         gen_cmd["gen_params"] = params;
-        gen_cmd["apply_gen_params"] = serde_json::Value::Bool(setting_enabled("gen_params_apply"));
+        // 文件夹显式配置了参数时默认应用；否则沿用全局开关
+        let folder_has_params = folder_profile.model.is_some()
+            || folder_profile.ratio.is_some()
+            || folder_profile.style.is_some();
+        gen_cmd["apply_gen_params"] =
+            serde_json::Value::Bool(folder_has_params || setting_enabled("gen_params_apply"));
     }
     if let Err(e) = scheduler.send_sidecar_cmd(gen_cmd) {
         set_task_status(app, tid, "failed", &format!("发送生图命令失败: {}", e));
@@ -3004,6 +3161,21 @@ mod tests {
         assert_eq!(reference_pick_count(Some(20)), 20);
         // 预期未启用（全局留空）时沿用默认 5 张
         assert_eq!(reference_pick_count(None), DEFAULT_EXPECTED_IMAGES_PER_ROUND);
+    }
+
+    #[test]
+    fn reference_count_priority_folder_then_project_then_global() {
+        // 文件夹配置优先
+        assert_eq!(merge_reference_count(Some(2), Some(3), Some(4), Some(5)), 2);
+        // 文件夹未配置 → 项目
+        assert_eq!(merge_reference_count(None, Some(3), Some(4), Some(5)), 3);
+        // 项目和文件夹都未配置 → 全局
+        assert_eq!(merge_reference_count(None, None, Some(4), Some(5)), 4);
+        // 都没配置 → 沿用预期张数（旧行为）
+        assert_eq!(merge_reference_count(None, None, None, Some(6)), 6);
+        assert_eq!(merge_reference_count(None, None, None, None), DEFAULT_EXPECTED_IMAGES_PER_ROUND);
+        // 非法值（<1）被跳过
+        assert_eq!(merge_reference_count(Some(0), Some(-1), Some(2), None), 2);
     }
 
     #[test]

@@ -27,6 +27,7 @@ export default function SettingsPage() {
   const [autoRunGate, setAutoRunGate] = useState(false)
   const [defaultQuota, setDefaultQuota] = useState('0')
   const [expectedImages, setExpectedImages] = useState('5')
+  const [referenceImages, setReferenceImages] = useState('5')
   const [deleteConversation, setDeleteConversation] = useState(false)
   const [aipRootDir, setAipRootDir] = useState('')
   const [deleteSourceAfterLivePhoto, setDeleteSourceAfterLivePhoto] = useState(true)
@@ -56,6 +57,8 @@ export default function SettingsPage() {
     if (dq != null) setDefaultQuota(dq)
     const ei = await settingsGet('expected_images_per_round')
     setExpectedImages(ei == null ? '5' : ei)
+    const ri = await settingsGet('reference_images_per_round')
+    setReferenceImages(ri == null ? '5' : ri)
     const dc = await settingsGet('delete_conversation_after_download')
     setDeleteConversation(dc === 'true')
     const aip = await settingsGet('aip_root_dir')
@@ -271,6 +274,34 @@ export default function SettingsPage() {
           </label>
         </div>
         <div style={{ marginBottom: '16px' }}>
+          <label style={{ display: 'block', fontSize: '13px', color: '#6b7280', marginBottom: '6px' }}>{t('settings.referenceImages')}</label>
+          <p style={{ fontSize: '12px', color: '#9ca3af', margin: '0 0 8px' }}>{t('settings.referenceImagesNote')}</p>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+            <input
+              type="number"
+              min={1}
+              max={20}
+              value={referenceImages}
+              onChange={(e) => setReferenceImages(e.target.value)}
+              onBlur={() => {
+                const trimmed = referenceImages.trim()
+                if (trimmed !== '') {
+                  const n = Number(trimmed)
+                  if (!Number.isInteger(n) || n < 1 || n > 20) {
+                    notify(t('settings.referenceImagesInvalid'))
+                    return
+                  }
+                  setReferenceImages(String(n))
+                  void saveSetting('reference_images_per_round', String(n), setReferenceImages)
+                }
+              }}
+              placeholder="5"
+              style={{ width: '120px', padding: '8px 12px', border: '1px solid #d1d5db', borderRadius: '6px' }}
+            />
+            <span style={{ fontSize: '13px', color: '#6b7280' }}>{t('settings.referenceImagesUnit')}</span>
+          </div>
+        </div>
+        <div style={{ marginBottom: '16px' }}>
           <label style={{ display: 'block', fontSize: '13px', color: '#6b7280', marginBottom: '6px' }}>{t('settings.expectedImages')}</label>
           <p style={{ fontSize: '12px', color: '#9ca3af', margin: '0 0 8px' }}>{t('settings.expectedImagesNote')}</p>
           <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
@@ -450,9 +481,6 @@ export default function SettingsPage() {
             />
             {t('settings.autoRun')}
           </label>
-        </div>
-        <div style={{ marginBottom: '16px' }}>
-          <label style={{ display: 'block', fontSize: '13px', color: '#6b7280', marginBottom: '6px' }}>{t('settings.roundCountNote')}</label>
         </div>
         <div style={{ marginBottom: '16px' }}>
           <label style={{ display: 'block', fontSize: '13px', color: '#6b7280', marginBottom: '6px' }}>{t('settings.versionLabel')}</label>

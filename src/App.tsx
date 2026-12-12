@@ -3,7 +3,6 @@ import { useI18n } from '@/i18n'
 import DashboardPage from '@/pages/Dashboard'
 import ProjectsPage from '@/pages/Projects'
 import AccountsPage from '@/pages/Accounts'
-import ExecutionPage from '@/pages/Execution'
 import RoundDetail from '@/pages/RoundDetail'
 import ProjectWorkspace from '@/pages/ProjectWorkspace'
 import LogsPage from '@/pages/Logs'
@@ -11,14 +10,13 @@ import SettingsPage from '@/pages/Settings'
 import NotificationCenter from '@/components/NotificationCenter'
 import { taskFolderLocator, type FolderSelection } from '@/hooks/api'
 
-type Page = 'dashboard' | 'projects' | 'projectWorkspace' | 'accounts' | 'tasks' | 'settings' | 'taskDetail' | 'logs'
+type Page = 'dashboard' | 'projects' | 'projectWorkspace' | 'accounts' | 'settings' | 'taskDetail' | 'logs'
 
 const PAGE_LABELS: Record<Page, string> = {
   dashboard: 'nav.dashboard',
   projects: 'nav.projects',
   projectWorkspace: 'nav.projects',
   accounts: 'nav.accounts',
-  tasks: 'nav.tasks',
   settings: 'nav.settings',
   taskDetail: 'nav.tasks',
   logs: 'nav.logs',
@@ -29,9 +27,8 @@ export default function App() {
   const [page, setPage] = useState<Page>('dashboard')
   const [selectedFolder, setSelectedFolder] = useState<FolderSelection | null>(null)
   const [selectedProject, setSelectedProject] = useState<{ id: number; name: string } | null>(null)
-  const [taskReturn, setTaskReturn] = useState<Page>('tasks')
 
-  const navItems: Page[] = ['dashboard', 'projects', 'accounts', 'tasks', 'logs', 'settings']
+  const navItems: Page[] = ['dashboard', 'projects', 'accounts', 'logs', 'settings']
 
   return (
     <div style={{ display: 'flex', height: '100vh', overflow: 'hidden' }}>
@@ -39,7 +36,7 @@ export default function App() {
         <div style={{ padding: '0 16px 24px', fontSize: '18px', fontWeight: '700', color: '#1a1a1a' }}>{t('app.title')}</div>
         <nav style={{ flex: 1, overflowY: 'auto', padding: '0 8px' }}>
           {navItems.map((p) => {
-            const active = page === p || (page === 'taskDetail' && p === 'tasks') || (page === 'projectWorkspace' && p === 'projects')
+            const active = page === p || (page === 'projectWorkspace' && p === 'projects')
             return (
               <a
                 key={p}
@@ -66,7 +63,7 @@ export default function App() {
             {t('lang.zh')} / {t('lang.en')}
             <select
               value={lang}
-              onChange={(e) => setLang(e.target.value as any)}
+              onChange={(e) => setLang(e.target.value as 'zh-CN' | 'en-US')}
               style={{ marginLeft: '6px', fontSize: '13px' }}
             >
               <option value="zh-CN">{t('lang.zh')}</option>
@@ -81,7 +78,6 @@ export default function App() {
             const loc = await taskFolderLocator(id)
             if (loc) {
               setSelectedFolder({ projectId: loc[0], folder: loc[1], taskId: id })
-              setTaskReturn('tasks')
               setPage('taskDetail')
             }
           } catch (e) {
@@ -94,13 +90,11 @@ export default function App() {
           <ProjectWorkspace
             projectId={selectedProject.id}
             projectName={selectedProject.name}
-            onOpenTask={(sel) => { setSelectedFolder(sel); setTaskReturn('projectWorkspace'); setPage('taskDetail') }}
             onBack={() => setPage('projects')}
           />
         )}
         {page === 'accounts' && <AccountsPage />}
-        {page === 'tasks' && <ExecutionPage onFolderSelect={(sel) => { setSelectedFolder(sel); setTaskReturn('tasks'); setPage('taskDetail') }} />}
-        {page === 'taskDetail' && selectedFolder && <RoundDetail selection={selectedFolder} onBack={() => setPage(taskReturn)} />}
+        {page === 'taskDetail' && selectedFolder && <RoundDetail selection={selectedFolder} onBack={() => setPage('dashboard')} />}
         {page === 'logs' && <LogsPage />}
         {page === 'settings' && <SettingsPage />}
       </main>

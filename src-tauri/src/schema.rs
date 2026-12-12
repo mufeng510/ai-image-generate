@@ -10,6 +10,7 @@ pub fn create_tables(conn: &Connection) -> Result<(), Box<dyn std::error::Error>
             prompt_path TEXT,
             gen_params_json TEXT,
             expected_images_per_round INTEGER,
+            reference_images_per_round INTEGER,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -37,6 +38,7 @@ pub fn create_tables(conn: &Connection) -> Result<(), Box<dyn std::error::Error>
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
             output_folder TEXT,
+            folder_path TEXT,
             project_id INTEGER,
             account_id INTEGER,
             status TEXT NOT NULL DEFAULT 'pending',
@@ -132,6 +134,42 @@ pub fn create_tables(conn: &Connection) -> Result<(), Box<dyn std::error::Error>
         );
         CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications(created_at);
         CREATE INDEX IF NOT EXISTS idx_notifications_read ON notifications(read);
+
+        -- 实况批次：一次「从成片库组装 + 调 AIP 转换」的记录
+        CREATE TABLE IF NOT EXISTS live_photo_batches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            input_dir TEXT NOT NULL,
+            output_dir TEXT,
+            status TEXT NOT NULL DEFAULT 'assembling',
+            groups INTEGER NOT NULL DEFAULT 0,
+            folder_count INTEGER NOT NULL DEFAULT 0,
+            total_images INTEGER NOT NULL DEFAULT 0,
+            success INTEGER NOT NULL DEFAULT 0,
+            failed INTEGER NOT NULL DEFAULT 0,
+            error TEXT,
+            originals_deleted INTEGER,
+            created_at TEXT NOT NULL,
+            finished_at TEXT,
+            FOREIGN KEY (project_id) REFERENCES projects(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_live_photo_batches_project ON live_photo_batches(project_id);
+        CREATE INDEX IF NOT EXISTS idx_live_photo_batches_status ON live_photo_batches(status);
+
+        -- 批次清单：seq 即 _livephoto 里的文件序号（001…），source_path 是成片库里的原文件
+        CREATE TABLE IF NOT EXISTS live_photo_batch_images (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            batch_id INTEGER NOT NULL,
+            seq INTEGER NOT NULL,
+            group_no INTEGER NOT NULL,
+            folder TEXT NOT NULL,
+            source_path TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'planned',
+            FOREIGN KEY (batch_id) REFERENCES live_photo_batches(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_live_photo_batch_images_batch ON live_photo_batch_images(batch_id);
         "#,
     )?;
     Ok(())
@@ -158,10 +196,12 @@ pub fn migrate(conn: &Connection) -> Result<(), Box<dyn std::error::Error>> {
 fn migrate_inner(conn: &Connection) -> Result<(), Box<dyn std::error::Error>> {
     ensure_column(conn, "tasks", "interrupted_status", "TEXT")?;
     ensure_column(conn, "tasks", "output_folder", "TEXT")?;
+    ensure_column(conn, "tasks", "folder_path", "TEXT")?;
     ensure_column(conn, "task_rounds", "output_dir", "TEXT")?;
     ensure_column(conn, "accounts", "order_index", "INTEGER")?;
     ensure_column(conn, "projects", "gen_params_json", "TEXT")?;
     ensure_column(conn, "projects", "expected_images_per_round", "INTEGER")?;
+    ensure_column(conn, "projects", "reference_images_per_round", "INTEGER")?;
     ensure_column(conn, "task_rounds", "expected_count", "INTEGER")?;
     ensure_column(conn, "accounts", "persisted_verified_images", "INTEGER DEFAULT 0")?;
     ensure_column(conn, "accounts", "persisted_completed_rounds", "INTEGER DEFAULT 0")?;
@@ -222,7 +262,7 @@ fn migrate_inner(conn: &Connection) -> Result<(), Box<dyn std::error::Error>> {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap_or(0);
     // 只提升，不回退：避免覆盖未来更高的版本号
-    let target: i64 = 6;
+    let target: i64 = 8;
     if current < target {
         conn.pragma_update(None, "user_version", target)?;
     }
@@ -308,7 +348,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(order, vec![1, 2]);
-        assert_eq!(user_version(&conn), 6);
+        assert_eq!(user_version(&conn), 8);
     }
 
     #[test]
@@ -328,6 +368,6 @@ mod tests {
         assert!(columns(&conn, "projects").contains(&"gen_params_json".to_string()));
         assert!(columns(&conn, "projects").contains(&"expected_images_per_round".to_string()));
         assert!(columns(&conn, "task_rounds").contains(&"expected_count".to_string()));
-        assert_eq!(user_version(&conn), 6);
+        assert_eq!(user_version(&conn), 8);
     }
 }

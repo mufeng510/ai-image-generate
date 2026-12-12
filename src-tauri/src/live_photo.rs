@@ -209,20 +209,28 @@ pub fn default_output_dir(cfg: &Value, aip_root: &Path) -> Result<PathBuf, Strin
     })
 }
 
-/** 任务文件夹：<项目根>/output/<任务文件夹名>/；旧数据回落到清洗后的任务名 */
+/** 任务文件夹：<项目根>/output/<任务文件夹名>/；旧数据回落到清洗后的任务名。
+ *  文件夹工作流的任务则在 <项目根>/output/待筛选/<参考文件夹>/<任务文件夹名>/。 */
 pub fn task_input_dir(task_id: i64) -> Result<PathBuf, String> {
     let conn = get_connection()?;
-    let (name, folder, root): (String, Option<String>, String) = conn
+    let (name, folder, root, folder_path): (String, Option<String>, String, Option<String>) = conn
         .query_row(
-            "SELECT t.name, t.output_folder, p.root_path FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
+            "SELECT t.name, t.output_folder, p.root_path, t.folder_path FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
             [task_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .map_err(|e| format!("读取任务信息失败：{}", e))?;
     let folder_name = folder
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| crate::task_scheduler::sanitize_dir_component(&name));
-    let dir = task_output_dir(&PathBuf::from(root).join("output"), &folder_name);
+    let dir = match folder_path.map(|s| s.trim().replace('\\', "/")).filter(|s| !s.is_empty()) {
+        Some(rel) => PathBuf::from(root)
+            .join("output")
+            .join(crate::workspace::STAGING_DIR)
+            .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+            .join(folder_name),
+        None => task_output_dir(&PathBuf::from(root).join("output"), &folder_name),
+    };
     if !dir.is_dir() {
         return Err(format!("该任务尚无输出目录：{}", dir.display()));
     }
@@ -281,7 +289,7 @@ fn ensure_object(cfg: &mut Value, key: &str) {
 
 /// 合并运行覆盖：递归开、本地动态；删除原件由命令行开关决定，
 /// 因此这里不再强制 false，也不擅自改成 true。隐藏图片等步骤保持用户原样。
-fn apply_run_overrides(aip_cfg: &Value, output_dir: &Path) -> Value {
+pub(crate) fn apply_run_overrides(aip_cfg: &Value, output_dir: &Path) -> Value {
     let mut cfg = aip_cfg.clone();
     if !cfg.is_object() {
         cfg = json!({});
@@ -301,7 +309,7 @@ fn apply_run_overrides(aip_cfg: &Value, output_dir: &Path) -> Value {
 }
 
 /// 基于用户 AIP 配置生成一次性配置文件。
-fn build_run_config(aip_cfg: &Value, output_dir: &Path, job_id: &str) -> Result<PathBuf, String> {
+pub(crate) fn build_run_config(aip_cfg: &Value, output_dir: &Path, job_id: &str) -> Result<PathBuf, String> {
     let cfg = apply_run_overrides(aip_cfg, output_dir);
     let dir = app_data_dir()?;
     std::fs::create_dir_all(&dir)
@@ -339,7 +347,7 @@ fn read_delete_source_setting() -> bool {
  * "stream did not contain valid UTF-8"，但产物其实已经生成成功。
  * 策略：UTF-8 优先 → GB18030（GBK 超集）→ 有损兜底，保证不误报失败。
  */
-fn decode_cli_output(bytes: &[u8]) -> String {
+pub(crate) fn decode_cli_output(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_string();
     }
@@ -351,7 +359,7 @@ fn decode_cli_output(bytes: &[u8]) -> String {
 }
 
 /// AIP 0.10+ 才支持 --delete-originals；旧版回退为保留原件，不传未知参数。
-fn detect_delete_support(cli: &ResolvedCli) -> bool {
+pub(crate) fn detect_delete_support(cli: &ResolvedCli) -> bool {
     let mut cmd = Command::new(&cli.program);
     for arg in &cli.pre_args {
         cmd.arg(arg);

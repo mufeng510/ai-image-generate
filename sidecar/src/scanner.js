@@ -47,8 +47,9 @@ function isSupportedImage(filePath) {
   return SUPPORTED_EXTS.has(ext);
 }
 
-/** 递归扫描目录下所有有效图片文件 */
-async function scanImages(rootDir) {
+/** 递归扫描目录下所有有效图片文件（directOnly 时只看根目录自己的图片） */
+async function scanImages(rootDir, options = {}) {
+  const directOnly = options.directOnly === true;
   const images = []; // { path, name, dir, sha256, size }
 
   async function walk(dir) {
@@ -91,9 +92,11 @@ async function scanImages(rootDir) {
       }
     }
 
-    // 递归处理子目录（子目录也独立参与抽取）
-    for (const subdir of subdirs) {
-      await walk(subdir);
+    // 递归处理子目录（子目录也独立参与抽取）；directOnly 用于「按参考文件夹生成」
+    if (!directOnly) {
+      for (const subdir of subdirs) {
+        await walk(subdir);
+      }
     }
   }
 
@@ -102,8 +105,8 @@ async function scanImages(rootDir) {
 }
 
 /** 扫描并按文件夹分组（每个文件夹作为独立抽取单元） */
-async function scanFolders(rootDir) {
-  const images = await scanImages(rootDir);
+async function scanFolders(rootDir, options = {}) {
+  const images = await scanImages(rootDir, options);
   const folders = new Map(); // dirPath -> { dir, dirName, images: [] }
 
   for (const img of images) {

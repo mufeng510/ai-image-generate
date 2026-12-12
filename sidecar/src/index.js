@@ -239,7 +239,7 @@ async function scanAndSelect(cmd) {
   const pool = new ImagePool(path.join(stateDir, 'pool.json'));
 
   log('info', `扫描参考图片目录: ${rootPath}`);
-  const folders = await scanFolders(rootPath);
+  const folders = await scanFolders(rootPath, { directOnly: cmd.direct_only === true });
   const allPaths = [];
   for (const f of folders) for (const img of f.images) allPaths.push(img.path);
   pool.prune(allPaths);

@@ -141,6 +141,14 @@ fn delete_project_records(
 ) -> Result<ProjectDeletePreview, String> {
     let preview = project_dependents(tx, id)?;
     tx.execute(
+        "DELETE FROM live_photo_batch_images WHERE batch_id IN (SELECT id FROM live_photo_batches WHERE project_id = ?1)",
+        rusqlite::params![id],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM live_photo_batches WHERE project_id = ?1",
+        rusqlite::params![id],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
         "DELETE FROM task_images WHERE task_round_id IN (SELECT id FROM task_rounds WHERE task_id IN (SELECT id FROM tasks WHERE project_id = ?1))",
         rusqlite::params![id],
     ).map_err(|e| e.to_string())?;
@@ -538,6 +546,9 @@ pub async fn project_rename(id: i64, name: String) -> Result<Project, String> {
             rewrite_path_column(&tx, "task_rounds", "output_dir", &old_root_str, &new_root_str)?;
             rewrite_path_column(&tx, "task_images", "saved_path", &old_root_str, &new_root_str)?;
             rewrite_path_column(&tx, "image_pool_records", "image_path", &old_root_str, &new_root_str)?;
+            rewrite_path_column(&tx, "live_photo_batches", "input_dir", &old_root_str, &new_root_str)?;
+            rewrite_path_column(&tx, "live_photo_batches", "output_dir", &old_root_str, &new_root_str)?;
+            rewrite_path_column(&tx, "live_photo_batch_images", "source_path", &old_root_str, &new_root_str)?;
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
@@ -570,7 +581,7 @@ pub async fn project_rename(id: i64, name: String) -> Result<Project, String> {
 }
 
 /** 读取项目根目录，并要求目录仍然存在 */
-fn project_root_by_id(id: i64) -> Result<std::path::PathBuf, String> {
+pub(crate) fn project_root_by_id(id: i64) -> Result<std::path::PathBuf, String> {
     let conn = get_connection().map_err(|e| e.to_string())?;
     let root_path: String = conn
         .query_row("SELECT root_path FROM projects WHERE id = ?1", [id], |row| {
@@ -584,7 +595,7 @@ fn project_root_by_id(id: i64) -> Result<std::path::PathBuf, String> {
     Ok(root)
 }
 
-fn open_in_file_manager(path: &std::path::Path) -> Result<(), String> {
+pub(crate) fn open_in_file_manager(path: &std::path::Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut c = std::process::Command::new("explorer");
@@ -717,6 +728,37 @@ pub async fn project_expected_images_set(id: i64, value: Option<i64>) -> Result<
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub async fn project_reference_images_get(id: i64) -> Result<Option<i64>, String> {
+    let conn = get_connection().map_err(|e| e.to_string())?;
+    conn.query_row(
+        "SELECT reference_images_per_round FROM projects WHERE id = ?1",
+        [id],
+        |row| row.get::<_, Option<i64>>(0),
+    )
+    .map_err(|_| "项目不存在".to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn project_reference_images_set(id: i64, value: Option<i64>) -> Result<Option<i64>, String> {
+    let normalized = match value {
+        Some(v) => Some(normalize_expected_images(v)?),
+        None => None,
+    };
+    let conn = get_connection().map_err(|e| e.to_string())?;
+    let now = Utc::now().to_rfc3339();
+    let affected = conn
+        .execute(
+            "UPDATE projects SET reference_images_per_round = ?1, updated_at = ?2 WHERE id = ?3",
+            rusqlite::params![normalized, now, id],
+        )
+        .map_err(|e| e.to_string())?;
+    if affected == 0 {
+        return Err("项目不存在".to_string());
+    }
+    Ok(normalized)
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub async fn project_prompt_set(id: i64, content: String) -> Result<(), String> {
     let root = project_root_by_id(id)?;
     std::fs::create_dir_all(&root).map_err(|e| format!("创建项目目录失败：{}", e))?;
@@ -749,7 +791,7 @@ pub const GEN_STYLES: &[&str] = &[
     "油墨印刷", "版画", "莫奈", "毕加索", "伦勃朗", "马蒂斯", "巴洛克", "复古动漫", "绘本",
 ];
 
-fn validate_gen_params(p: &crate::models::GenParams) -> Result<crate::models::GenParams, String> {
+pub(crate) fn validate_gen_params(p: &crate::models::GenParams) -> Result<crate::models::GenParams, String> {
     let ok = |v: &Option<String>, allow: &[&str], name: &str| -> Result<Option<String>, String> {
         match v {
             Some(s) => {
@@ -795,7 +837,7 @@ fn persisted_gen_params(json: Option<String>) -> crate::models::GenParams {
     }
 }
 
-fn is_supported_image(path: &std::path::Path) -> bool {
+pub(crate) fn is_supported_image(path: &std::path::Path) -> bool {
     match path.extension().and_then(|e| e.to_str()) {
         Some(ext) => {
             let ext = ext.to_ascii_lowercase();
@@ -806,7 +848,7 @@ fn is_supported_image(path: &std::path::Path) -> bool {
 }
 
 /** 递归统计 references 下每个“直接包含图片”的文件夹 */
-fn scan_reference_stats(root: &std::path::Path) -> crate::models::ProjectReferenceStats {
+pub(crate) fn scan_reference_stats(root: &std::path::Path) -> crate::models::ProjectReferenceStats {
     use crate::models::{ProjectReferenceStats, ReferenceFolder};
 
     let references_root = root.join("references");
@@ -936,7 +978,7 @@ fn safe_subfolder(rel: &str) -> Result<std::path::PathBuf, String> {
 }
 
 /** 目标已存在时追加 " (n)"；全部占用则返回 None（由调用方报错，避免覆盖） */
-fn unique_destination(dest: &std::path::Path) -> Option<std::path::PathBuf> {
+pub(crate) fn unique_destination(dest: &std::path::Path) -> Option<std::path::PathBuf> {
     let exists = |p: &std::path::Path| p.symlink_metadata().is_ok();
     if !exists(dest) {
         return Some(dest.to_path_buf());
@@ -987,21 +1029,21 @@ fn sha256_file(path: &std::path::Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn canonical_references(root: &std::path::Path) -> Result<std::path::PathBuf, String> {
+pub(crate) fn canonical_references(root: &std::path::Path) -> Result<std::path::PathBuf, String> {
     let refs = root.join("references");
     refs.canonicalize()
         .map_err(|e| format!("参考图目录不存在：{}（{}）", refs.display(), e))
 }
 
 /** 校验 references 目录存在；缺失时创建（位于项目根目录下，安全） */
-fn ensure_references(root: &std::path::Path) -> Result<std::path::PathBuf, String> {
+pub(crate) fn ensure_references(root: &std::path::Path) -> Result<std::path::PathBuf, String> {
     let refs = root.join("references");
     std::fs::create_dir_all(&refs).map_err(|e| format!("创建参考图目录失败：{}", e))?;
     canonical_references(root)
 }
 
 /** 定位 base 内已存在的路径；越界或不存在则报错 */
-fn ensure_within(base: &std::path::Path, candidate: &std::path::Path) -> Result<std::path::PathBuf, String> {
+pub(crate) fn ensure_within(base: &std::path::Path, candidate: &std::path::Path) -> Result<std::path::PathBuf, String> {
     let canonical = candidate
         .canonicalize()
         .map_err(|e| format!("路径不存在：{}（{}）", candidate.display(), e))?;
@@ -1012,7 +1054,7 @@ fn ensure_within(base: &std::path::Path, candidate: &std::path::Path) -> Result<
 }
 
 /** 为 base 内（可能尚不存在的）相对子目录计算最终路径；先校验最深已存在祖先再拼接，避免 junction 逃逸 */
-fn ensure_destination_within(
+pub(crate) fn ensure_destination_within(
     base: &std::path::Path,
     rel: &std::path::Path,
 ) -> Result<std::path::PathBuf, String> {
@@ -1042,7 +1084,7 @@ fn resolve_ref_path(id: i64, path: &str) -> Result<std::path::PathBuf, String> {
     ensure_within(&base, std::path::Path::new(path))
 }
 
-fn relative_under(base: &std::path::Path, target: &std::path::Path) -> String {
+pub(crate) fn relative_under(base: &std::path::Path, target: &std::path::Path) -> String {
     target
         .strip_prefix(base)
         .map(|rel| {
@@ -1054,7 +1096,7 @@ fn relative_under(base: &std::path::Path, target: &std::path::Path) -> String {
         .unwrap_or_else(|_| target.to_string_lossy().replace('\\', "/"))
 }
 
-fn modified_rfc3339(metadata: &std::fs::Metadata) -> Option<String> {
+pub(crate) fn modified_rfc3339(metadata: &std::fs::Metadata) -> Option<String> {
     metadata
         .modified()
         .ok()
@@ -2160,8 +2202,21 @@ pub async fn cleanup_stale_task_records() -> Result<i64, String> {
         let root_path: Option<String> = conn.query_row(
             "SELECT p.root_path FROM projects p JOIN tasks t ON t.project_id = p.id WHERE t.id = ?1",
             [id], |r| r.get(0)).ok();
+        let folder_path: Option<String> = conn.query_row(
+            "SELECT folder_path FROM tasks WHERE id = ?1",
+            [id], |r| r.get::<_, Option<String>>(0)).ok().flatten();
         let exists = root_path
-            .map(|root| std::path::PathBuf::from(root).join("output").join(&folder_name).is_dir())
+            .map(|root| {
+                let base = std::path::PathBuf::from(root).join("output");
+                match folder_path.filter(|s| !s.trim().is_empty()) {
+                    Some(rel) => base
+                        .join(crate::workspace::STAGING_DIR)
+                        .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+                        .join(&folder_name)
+                        .is_dir(),
+                    None => base.join(&folder_name).is_dir(),
+                }
+            })
             .unwrap_or(false);
         if !exists {
             let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -2333,6 +2388,7 @@ pub async fn task_create(
     project_id: i64,
     account_id: Option<i64>,
     rounds: Option<i64>,
+    folder: Option<String>,
 ) -> Result<Task, String> {
     let total_rounds = rounds.unwrap_or(1).clamp(1, 999);
     let conn = get_connection().map_err(|e| e.to_string())?;
@@ -2343,6 +2399,36 @@ pub async fn task_create(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|_| "项目不存在".to_string())?;
+    let project_root_buf = std::path::PathBuf::from(&project_root);
+
+    // 文件夹工作流：校验文件夹真实存在、位于 references 内且有直接图片
+    let folder_scope: Option<String> = match folder {
+        Some(raw) if !raw.trim().is_empty() => {
+            let rel = crate::workspace::normalize_rel(&raw)?;
+            let refs = canonical_references(&project_root_buf)?;
+            let dir = ensure_within(
+                &refs,
+                &refs.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
+            )?;
+            if !dir.is_dir() {
+                return Err(format!("参考文件夹不存在：{}", rel));
+            }
+            let count = std::fs::read_dir(&dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|e| e.path().is_file() && is_supported_image(&e.path()))
+                        .count()
+                })
+                .unwrap_or(0);
+            if count == 0 {
+                return Err(format!("该文件夹没有参考图片：{}", rel));
+            }
+            Some(rel)
+        }
+        _ => None,
+    };
+
     // 账号：显式优先（单次任务指定优先账号）；否则按列表顺序自动轮换（跳过未登录或已达阈值的账号）
     let account_id = match account_id {
         Some(id) if id > 0 => {
@@ -2357,27 +2443,46 @@ pub async fn task_create(
         Some(_) => return Err("账号 id 非法，请传正整数或缺省（自动选择）".to_string()),
         None => crate::task_scheduler::auto_pick_account_id(&conn)?,
     };
-    let name = make_task_name(&project_name);
-    let folder = allocate_task_folder(&std::path::PathBuf::from(&project_root).join("output"), &project_name);
+    let name = match &folder_scope {
+        Some(rel) => {
+            let base = std::path::Path::new(rel)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| rel.clone());
+            format!("{}-{}-{}", project_name.trim(), base, Local::now().format("%Y-%m-%d"))
+        }
+        None => make_task_name(&project_name),
+    };
+    // 文件夹任务的产物落在 output/待筛选/<参考文件夹>/ 下，唯一性在对应目录内判断
+    let task_output_root = match &folder_scope {
+        Some(rel) => project_root_buf
+            .join("output")
+            .join(crate::workspace::STAGING_DIR)
+            .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
+        None => project_root_buf.join("output"),
+    };
+    let folder_name = allocate_task_folder(&task_output_root, &project_name);
     let now = Utc::now().to_rfc3339();
     conn.execute(
-        "INSERT INTO tasks (name, output_folder, project_id, account_id, status, total_rounds, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?6)",
-        rusqlite::params![name, folder, project_id, account_id, total_rounds, now],
+        "INSERT INTO tasks (name, output_folder, folder_path, project_id, account_id, status, total_rounds, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?7)",
+        rusqlite::params![name, folder_name, folder_scope, project_id, account_id, total_rounds, now],
     )
     .map_err(|e| e.to_string())?;
     let last_id = conn.last_insert_rowid();
-    // 清单落盘失败则撤销任务行，避免留下没有文件夹的「幽灵任务」
-    if let Err(e) = task_scheduler::write_task_meta(
-        &std::path::PathBuf::from(&project_root),
-        &folder,
-        last_id,
-        project_id,
-        account_id,
-        total_rounds,
-        &now,
-    ) {
-        let _ = conn.execute("DELETE FROM tasks WHERE id = ?1", [last_id]);
-        return Err(e);
+    // 旧流程的清单落盘失败则撤销任务行；文件夹工作流不往待筛选目录写清单文件
+    if folder_scope.is_none() {
+        if let Err(e) = task_scheduler::write_task_meta(
+            &project_root_buf,
+            &folder_name,
+            last_id,
+            project_id,
+            account_id,
+            total_rounds,
+            &now,
+        ) {
+            let _ = conn.execute("DELETE FROM tasks WHERE id = ?1", [last_id]);
+            return Err(e);
+        }
     }
 
     // 创建即入队：开启调度闸门；队列空闲时调度器下一轮立即拣取该任务，

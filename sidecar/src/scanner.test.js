@@ -94,6 +94,18 @@ async function main() {
     });
   });
 
+  await test('scanFolders: directOnly 只统计根目录自己的图片，不递归子目录', async () => {
+    await withFixture(async (root) => {
+      touchImage(root, 'root.png');
+      touchImage(root, 'nested/nested.png');
+
+      const scanned = await scanFolders(root, { directOnly: true });
+      assertEqual(scanned.length, 1, 'folder count');
+      assertEqual(scanned[0].dir, root, 'only the root folder');
+      assertEqual(scanned[0].images.length, 1, 'root direct images only');
+    });
+  });
+
   await test('scanFolders: 空目录不出现，note.txt 不计数', async () => {
     await withFixture(async (root) => {
       touchImage(root, 'a.png');

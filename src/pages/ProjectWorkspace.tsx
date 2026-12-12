@@ -1,23 +1,21 @@
 /**
  * src/pages/ProjectWorkspace.tsx
  *
- * 项目工作台：进入一个项目后，任务列表来自该项目的 output 目录下的文件夹。
- * 参考图与提示词/参数沿用项目级 API，保持单一项目上下文。
+ * 项目工作台：参考图、成片流程、提示词与参数。
+ * 旧的「任务」列表已由「成片流程」取代；任务队列页面已移除。
  */
 
-import { useState, useEffect, useCallback } from 'react'
+import { useEffect, useState } from 'react'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import {
-  projectTaskFolders,
-  taskFolderOpen,
-  taskCreate,
-  accountList,
   projectPromptGet,
   projectPromptSet,
   projectGenParamsGet,
   projectGenParamsSet,
   projectExpectedImagesGet,
   projectExpectedImagesSet,
+  projectReferenceImagesGet,
+  projectReferenceImagesSet,
   projectReferenceStats,
   projectRefList,
   projectRefOpen,
@@ -26,26 +24,16 @@ import {
   GEN_MODEL_OPTIONS,
   GEN_RATIO_OPTIONS,
   GEN_STYLE_OPTIONS,
-  type TaskFolder,
-  type FolderSelection,
-  type Account,
   type GenParams,
   type ProjectReferenceStats,
   type ReferenceItem,
 } from '@/hooks/api'
 import { useI18n } from '@/i18n'
 import { useSaveHint } from '@/hooks/useSaveHint'
-import { formatDateTime } from '@/utils/datetime'
 import { notify } from '@/utils/dialog'
+import FolderWorkflow from '@/pages/FolderWorkflow'
 
-type Tab = 'tasks' | 'refs' | 'settings'
-
-const FOLDER_STATUS_COLORS: Record<string, string> = {
-  generating: '#2563eb',
-  pending_review: '#d97706',
-  converted: '#16a34a',
-  empty: '#6b7280',
-}
+type Tab = 'refs' | 'flow' | 'settings'
 
 const btnStyle: React.CSSProperties = {
   padding: '6px 12px', border: '1px solid #d1d5db', borderRadius: '6px',
@@ -58,63 +46,65 @@ const primaryStyle: React.CSSProperties = {
 interface Props {
   projectId: number
   projectName: string
-  onOpenTask: (sel: FolderSelection) => void
   onBack: () => void
 }
 
-export default function ProjectWorkspace({ projectId, projectName, onOpenTask, onBack }: Props) {
+/** 文件夹排序：数字前缀按数值升序在前，其余按名称（与后端抽图规则一致）。 */
+function numericPrefix(name: string): number | null {
+  const match = /^(\d+)(?:[\s._-]|$)/.exec(name)
+  if (!match) return null
+  const n = Number.parseInt(match[1], 10)
+  return Number.isFinite(n) ? n : null
+}
+
+function compareFolders(a: string, b: string): number {
+  const pa = numericPrefix(a)
+  const pb = numericPrefix(b)
+  if (pa !== null && pb !== null && pa !== pb) return pa - pb
+  if (pa !== null && pb === null) return -1
+  if (pa === null && pb !== null) return 1
+  return a.localeCompare(b)
+}
+
+function groupRefsByFolder(items: ReferenceItem[]): { folder: string; items: ReferenceItem[] }[] {
+  const map = new Map<string, ReferenceItem[]>()
+  for (const item of items) {
+    const key = item.folder && item.folder.trim() ? item.folder : '.'
+    const list = map.get(key)
+    if (list) list.push(item)
+    else map.set(key, [item])
+  }
+  return Array.from(map.entries())
+    .map(([folder, list]) => ({ folder, items: list }))
+    .sort((a, b) => compareFolders(a.folder, b.folder))
+}
+
+export default function ProjectWorkspace({ projectId, projectName, onBack }: Props) {
   const { t } = useI18n()
   const promptHint = useSaveHint()
   const paramsHint = useSaveHint()
-  const [tab, setTab] = useState<Tab>('tasks')
-  const [folders, setFolders] = useState<TaskFolder[]>([])
-  const [accounts, setAccounts] = useState<Account[]>([])
-  const [accountId, setAccountId] = useState('')
-  const [rounds, setRounds] = useState('1')
-  const [creating, setCreating] = useState(false)
+  const [tab, setTab] = useState<Tab>('flow')
 
   const [prompt, setPrompt] = useState('')
   const [savingPrompt, setSavingPrompt] = useState(false)
   const [genParams, setGenParams] = useState<GenParams>({})
   const [expected, setExpected] = useState('')
+  const [referenceCount, setReferenceCount] = useState('')
   const [stats, setStats] = useState<ProjectReferenceStats | null>(null)
   const [refs, setRefs] = useState<ReferenceItem[]>([])
-
-  const loadFolders = useCallback(async () => {
-    try { setFolders(await projectTaskFolders(projectId)) } catch (e) { console.error(e) }
-  }, [projectId])
-
-  useEffect(() => {
-    loadFolders()
-    accountList().then(setAccounts).catch(() => {})
-  }, [loadFolders])
 
   useEffect(() => {
     if (tab === 'settings') {
       projectPromptGet(projectId).then(setPrompt).catch(() => {})
       projectGenParamsGet(projectId).then(setGenParams).catch(() => {})
       projectExpectedImagesGet(projectId).then((v) => setExpected(v == null ? '' : String(v))).catch(() => {})
+      projectReferenceImagesGet(projectId).then((v) => setReferenceCount(v == null ? '' : String(v))).catch(() => {})
     }
     if (tab === 'refs') {
       projectReferenceStats(projectId).then(setStats).catch(() => {})
       projectRefList(projectId).then(setRefs).catch(() => {})
     }
   }, [tab, projectId])
-
-  async function handleCreate(e: React.FormEvent) {
-    e.preventDefault()
-    setCreating(true)
-    try {
-      await taskCreate(projectId, accountId ? Number(accountId) : null, Math.max(1, Math.min(999, Number(rounds) || 1)))
-      setAccountId('')
-      setRounds('1')
-      await loadFolders()
-    } catch (err) {
-      notify(t('tasks.createFailed') + err)
-    } finally {
-      setCreating(false)
-    }
-  }
 
   async function savePrompt() {
     setSavingPrompt(true)
@@ -131,18 +121,17 @@ export default function ProjectWorkspace({ projectId, projectName, onOpenTask, o
   async function saveParams() {
     try {
       await projectGenParamsSet(projectId, genParams)
-      const value = expected.trim() === '' ? null : Math.max(1, Math.min(999, Number(expected) || 1))
-      await projectExpectedImagesSet(projectId, value)
+      const expectedValue = expected.trim() === '' ? null : Math.max(1, Math.min(20, Number(expected) || 1))
+      await projectExpectedImagesSet(projectId, expectedValue)
+      const referenceValue = referenceCount.trim() === '' ? null : Math.max(1, Math.min(20, Number(referenceCount) || 1))
+      await projectReferenceImagesSet(projectId, referenceValue)
       paramsHint.markSaved(t('common.savedHint'))
     } catch (e) {
       notify(t('btn.save') + e)
     }
   }
 
-  const folderStatusLabel = (status: string) => {
-    const key = `tasks.folderStatus.${status}`
-    return t(key) === key ? status : t(key)
-  }
+  const refGroups = groupRefsByFolder(refs)
 
   return (
     <div style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
@@ -157,7 +146,7 @@ export default function ProjectWorkspace({ projectId, projectName, onOpenTask, o
       </div>
 
       <div style={{ display: 'flex', gap: '8px', borderBottom: '1px solid #e5e5e5' }}>
-        {([['tasks', 'workspace.tabTasks'], ['refs', 'workspace.tabRefs'], ['settings', 'workspace.tabSettings']] as [Tab, string][]).map(([key, label]) => (
+        {([['refs', 'workspace.tabRefs'], ['flow', 'flow.tab'], ['settings', 'workspace.tabSettings']] as [Tab, string][]).map(([key, label]) => (
           <button
             key={key}
             onClick={() => setTab(key)}
@@ -171,90 +160,42 @@ export default function ProjectWorkspace({ projectId, projectName, onOpenTask, o
         ))}
       </div>
 
-      {tab === 'tasks' && (
-        <>
-          <form onSubmit={handleCreate} style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-            <span style={{ fontSize: '13px', fontWeight: 600, color: '#374151' }}>{t('workspace.newTask')}</span>
-            <select value={accountId} onChange={(e) => setAccountId(e.target.value)} style={btnStyle} title={t('tasks.autoAccountTitle')}>
-              <option value="">{t('tasks.createPlaceholderAccount')}</option>
-              {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}{a.verified_images != null ? `（${a.verified_images}）` : ''}</option>)}
-            </select>
-            <label style={{ fontSize: '13px', color: '#374151' }}>
-              {t('tasks.rounds')}
-              <input type="number" min={1} max={999} value={rounds} onChange={(e) => setRounds(e.target.value)} style={{ ...btnStyle, width: '72px', marginLeft: '6px' }} />
-            </label>
-            <button type="submit" disabled={creating} style={primaryStyle}>{t('tasks.createTask')}</button>
-          </form>
-          <p style={{ fontSize: '12px', color: '#9ca3af', margin: '-12px 0 0' }}>{t('tasks.folderHint')}</p>
-
-          <div style={{ background: '#fff', border: '1px solid #e5e5e5', borderRadius: '12px', overflow: 'hidden' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead>
-                <tr style={{ background: '#f9fafb' }}>
-                  <th style={{ padding: '12px', textAlign: 'left', fontSize: '13px', color: '#6b7280' }}>{t('tasks.folderHeader')}</th>
-                  <th style={{ padding: '12px', textAlign: 'left', fontSize: '13px', color: '#6b7280' }}>{t('tasks.statusHeader')}</th>
-                  <th style={{ padding: '12px', textAlign: 'left', fontSize: '13px', color: '#6b7280' }}>{t('tasks.progressHeader')}</th>
-                  <th style={{ padding: '12px', textAlign: 'left', fontSize: '13px', color: '#6b7280' }}>{t('tasks.imageHeader')}</th>
-                  <th style={{ padding: '12px', textAlign: 'left', fontSize: '13px', color: '#6b7280' }}>{t('tasks.updatedHeader')}</th>
-                  <th style={{ padding: '12px', textAlign: 'left', fontSize: '13px', color: '#6b7280' }}>{t('tasks.actionsHeader')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {folders.map((folder) => (
-                  <tr
-                    key={folder.folder}
-                    style={{ borderBottom: '1px solid #e5e5e5', cursor: 'pointer' }}
-                    onClick={() => onOpenTask({ projectId, folder: folder.folder, taskId: folder.task_id })}
-                  >
-                    <td style={{ padding: '10px', fontSize: '13px', fontWeight: 500 }}>{folder.folder}</td>
-                    <td style={{ padding: '10px' }}>
-                      <span style={{ display: 'inline-block', padding: '2px 8px', borderRadius: '10px', fontSize: '11px', color: '#fff', backgroundColor: FOLDER_STATUS_COLORS[folder.status] || '#6b7280' }}>
-                        {folderStatusLabel(folder.status)}
-                      </span>
-                    </td>
-                    <td style={{ padding: '10px', fontSize: '13px', color: '#6b7280' }}>{folder.round_count}/{folder.total_rounds}</td>
-                    <td style={{ padding: '10px', fontSize: '13px', color: '#6b7280' }}>{folder.image_count}</td>
-                    <td style={{ padding: '10px', fontSize: '12px', color: '#6b7280' }}>{folder.updated_at ? formatDateTime(folder.updated_at) : '-'}</td>
-                    <td style={{ padding: '10px' }}>
-                      <button onClick={(e) => { e.stopPropagation(); taskFolderOpen(projectId, folder.folder).catch((err) => notify(err)) }} style={btnStyle}>
-                        {t('tasks.folderOpen')}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-                {folders.length === 0 && (
-                  <tr><td colSpan={6} style={{ padding: '24px', textAlign: 'center', color: '#9ca3af' }}>{t('tasks.noTasks')}</td></tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </>
-      )}
-
       {tab === 'refs' && (
-        <div style={{ background: '#fff', border: '1px solid #e5e5e5', borderRadius: '12px', padding: '20px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+        <div style={{ background: '#fff', border: '1px solid #e5e5e5', borderRadius: '12px', padding: '20px', display: 'flex', flexDirection: 'column', gap: '18px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <div style={{ fontSize: '13px', color: '#6b7280' }}>
               {stats ? t('projects.chartBars', { n: stats.total_images, folders: stats.folder_count }) : '…'}
             </div>
             <button onClick={() => projectOpenReferencesFolder(projectId).catch((e) => notify(e))} style={btnStyle} title={t('workspace.openRefsFolderTitle')}>{t('btn.openFolder')}</button>
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', gap: '12px', alignItems: 'start' }}>
-            {refs.map((item) => (
-              <div key={item.path} style={{ border: '1px solid #e5e5e5', borderRadius: '8px', overflow: 'hidden' }}>
-                <div style={{ width: '100%', background: '#f3f4f6' }}>
-                  <img src={convertFileSrc(item.path)} alt={item.name} style={{ display: 'block', width: '100%', height: 'auto', objectFit: 'contain' }} onError={(e) => { (e.target as HTMLElement).style.display = 'none' }} />
-                </div>
-                <div style={{ padding: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '4px' }}>
-                  <span style={{ fontSize: '11px', color: '#6b7280', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.relative_path}>{item.name}</span>
-                  <button onClick={() => projectRefOpen(projectId, item.path).catch((e) => notify(e))} style={{ ...btnStyle, padding: '2px 6px', margin: 0, fontSize: '11px' }}>{t('btn.view')}</button>
-                </div>
+          {refGroups.map((group) => (
+            <div key={group.folder}>
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', marginBottom: '10px', paddingBottom: '6px', borderBottom: '1px solid #f0f0f0' }}>
+                <span style={{ fontSize: '14px', fontWeight: 600, color: '#374151' }}>
+                  {group.folder === '.' ? t('projects.folderRoot') : group.folder}
+                </span>
+                <span style={{ fontSize: '12px', color: '#9ca3af' }}>{group.items.length}</span>
               </div>
-            ))}
-          </div>
-          {refs.length === 0 && <div style={{ padding: '32px', textAlign: 'center', color: '#9ca3af' }}>{t('roundDetail.noImages')}</div>}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', gap: '12px', alignItems: 'start' }}>
+                {group.items.map((item) => (
+                  <div key={item.path} style={{ border: '1px solid #e5e5e5', borderRadius: '8px', overflow: 'hidden' }}>
+                    <div style={{ width: '100%', background: '#f3f4f6' }}>
+                      <img src={convertFileSrc(item.path)} alt={item.name} style={{ display: 'block', width: '100%', height: '110px', objectFit: 'contain' }} onError={(e) => { (e.target as HTMLElement).style.display = 'none' }} />
+                    </div>
+                    <div style={{ padding: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '4px' }}>
+                      <span style={{ fontSize: '11px', color: '#6b7280', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.relative_path}>{item.name}</span>
+                      <button onClick={() => projectRefOpen(projectId, item.path).catch((e) => notify(e))} style={{ ...btnStyle, padding: '2px 6px', margin: 0, fontSize: '11px' }}>{t('btn.view')}</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+          {refGroups.length === 0 && <div style={{ padding: '32px', textAlign: 'center', color: '#9ca3af' }}>{t('roundDetail.noImages')}</div>}
         </div>
       )}
+
+      {tab === 'flow' && <FolderWorkflow projectId={projectId} />}
 
       {tab === 'settings' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', maxWidth: '860px' }}>
@@ -293,9 +234,16 @@ export default function ProjectWorkspace({ projectId, projectName, onOpenTask, o
                 </select>
               </label>
               <label style={{ fontSize: '13px', color: '#374151' }}>
-                {t('projects.expectedImages')}
-                <input type="number" min={1} max={20} value={expected} onChange={(e) => setExpected(e.target.value)} style={{ ...btnStyle, width: '72px', marginLeft: '6px' }} />
+                {t('projects.referenceImages')}
+                <input type="number" min={1} max={20} value={referenceCount} onChange={(e) => setReferenceCount(e.target.value)} placeholder={t('projects.referenceImagesPlaceholder')} style={{ ...btnStyle, width: '90px', marginLeft: '6px' }} />
               </label>
+              <label style={{ fontSize: '13px', color: '#374151' }}>
+                {t('projects.expectedImages')}
+                <input type="number" min={1} max={20} value={expected} onChange={(e) => setExpected(e.target.value)} placeholder={t('projects.expectedImagesPlaceholder')} style={{ ...btnStyle, width: '90px', marginLeft: '6px' }} />
+              </label>
+            </div>
+            <div style={{ fontSize: '12px', color: '#9ca3af' }}>
+              {t('projects.referenceImagesNote')}
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '10px' }}>
               {paramsHint.hint && <span style={{ fontSize: '12px', color: '#166534' }}>{paramsHint.hint}</span>}

@@ -4,9 +4,11 @@ use tauri::{Builder, Manager};
 mod commands;
 mod db;
 mod live_photo;
+mod live_photo_batch;
 mod models;
 mod schema;
 mod task_scheduler;
+mod workspace;
 
 use std::sync::Arc;
 use task_scheduler::Scheduler;
@@ -36,6 +38,8 @@ fn main() {
             commands::project_gen_params_set,
             commands::project_expected_images_get,
             commands::project_expected_images_set,
+            commands::project_reference_images_get,
+            commands::project_reference_images_set,
             commands::project_reference_stats,
             commands::project_task_history,
             commands::project_ref_list,
@@ -87,12 +91,29 @@ fn main() {
             commands::notification_clear,
             commands::live_photo_generate,
             commands::live_photo_probe,
+            workspace::project_work_folders,
+            workspace::folder_profile_set,
+            workspace::staging_images,
+            workspace::staging_delete_image,
+            workspace::staging_complete,
+            workspace::library_folders,
+            workspace::library_images,
+            workspace::library_delete_image,
+            workspace::live_photo_assemble,
+            workspace::live_photo_batches,
+            workspace::live_photo_batch_open,
+            workspace::folder_data_migrate,
+            live_photo_batch::live_photo_batch_generate,
         ])
         .setup(|app| {
             let _ = db::init_db();
             // 启动恢复：不自动执行上次未完成任务，标记为需人工处理并保留原状态
             if let Err(e) = task_scheduler::recover_interrupted_tasks() {
                 eprintln!("[启动] 恢复未完成任务失败: {}", e);
+            }
+            // 上次组装到一半的批次：按清单继续移动或标记失败（绝不重新复制）
+            if let Err(e) = workspace::reconcile_assembling_batches() {
+                eprintln!("[启动] 对账实况批次失败: {}", e);
             }
             // 在闭包外克隆 Arc 和 AppHandle，避免借用逃离
             let app_handle = app.app_handle().clone();
