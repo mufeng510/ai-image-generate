@@ -8,7 +8,7 @@
 
 'use strict';
 
-const { generatedImageKey, dedupeGeneratedImages } = require('./extractor');
+const { generatedImageKey, dedupeGeneratedImages, orderByDomKeys } = require('./extractor');
 
 let passed = 0;
 let failed = 0;
@@ -83,6 +83,23 @@ const TASK17_URLS = [
     const keys = out.map((img) => generatedImageKey(img.url));
     assertEqual(keys[0].includes('8772af'), true, '第一个保留 8772af');
     assertEqual(keys[1].includes('b9bfaa'), true, '第二个保留 b9bfaa');
+  });
+
+  await test('orderByDomKeys：按页面展示顺序重排，DOM 中不存在的保持原顺序排在最后', async () => {
+    const imgs = [
+      { identity: 'a', url: 'ua' },
+      { identity: 'b', url: 'ub' },
+      { identity: 'c', url: 'uc' },
+    ];
+    const out = orderByDomKeys(imgs, ['c', 'a']);
+    assertEqual(out.map((x) => x.identity).join(','), 'c,a,b', 'order');
+  });
+
+  await test('orderByDomKeys：重复 DOM key 只取首次位置；空 DOM 与空图片不报错', async () => {
+    const imgs = [{ identity: 'a' }, { identity: 'b' }];
+    assertEqual(orderByDomKeys(imgs, ['b', 'b', 'a']).map((x) => x.identity).join(','), 'b,a', 'dedupe');
+    assertEqual(orderByDomKeys(imgs, []).map((x) => x.identity).join(','), 'a,b', 'empty dom keeps order');
+    assertEqual(orderByDomKeys([], ['a']).length, 0, 'empty images');
   });
 
   console.log(`\n结果: ${passed} 通过, ${failed} 失败`);

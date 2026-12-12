@@ -66,6 +66,26 @@ function dedupeGeneratedImages(images) {
   return Array.from(best.values());
 }
 
+/**
+ * 按页面展示顺序排列已捕获图片：identity 在 domKeys 中越靠前越先返回；
+ * DOM 中不存在的图片保持原相对顺序排在最后。
+ * 用于让下载文件编号（001、002…）与页面上的生成顺序一致。
+ */
+function orderByDomKeys(images, domKeys) {
+  const rank = new Map();
+  for (const key of domKeys || []) {
+    if (!rank.has(key)) rank.set(key, rank.size);
+  }
+  return images
+    .map((img, i) => ({
+      img,
+      i,
+      rank: rank.has(img.identity) ? rank.get(img.identity) : Number.MAX_SAFE_INTEGER,
+    }))
+    .sort((a, b) => (a.rank - b.rank) || (a.i - b.i))
+    .map((x) => x.img);
+}
+
 /** URL 身份（去掉查询参数和片段，用于去重） */
 function urlIdentity(url) {
   try {
@@ -243,4 +263,5 @@ module.exports = {
   extractAndSaveImages,
   generatedImageKey,
   dedupeGeneratedImages,
+  orderByDomKeys,
 };

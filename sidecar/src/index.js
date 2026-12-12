@@ -312,10 +312,20 @@ async function probeAndExtract(cmd) {
 
   // 1. 优先：网络拦截缓存的无水印原图
   //    （/chat/completion EventStream 与 /im/chain/single 消息链快照中 creations 的 image.image_ori_raw）
-  const { parseImageOriRaws } = require('./extractor');
+  const { parseImageOriRaws, orderByDomKeys } = require('./extractor');
   let rawImages = [];
   try {
     rawImages = getCapturedImages(page);
+    if (rawImages.length > 1) {
+      // 网络响应的到达顺序不保证等于页面展示顺序：按 DOM 展示顺序重排，
+      // 保证下载文件编号（001、002…）与生成出来的顺序一致
+      const domKeys = await readGeneratedDomKeys(page);
+      const ordered = orderByDomKeys(rawImages, domKeys);
+      if (ordered.some((img, i) => img.identity !== rawImages[i].identity)) {
+        log('info', '已按页面展示顺序重排生成图片（下载编号与生成顺序一致）');
+      }
+      rawImages = ordered;
+    }
     if (rawImages.length) {
       log('info', `网络拦截缓存中找到 ${rawImages.length} 张无水印原图`);
     }
@@ -405,9 +415,9 @@ async function findSubmitButton(page) {
   return null;
 }
 
-/** 统计页面上已生成图片的数量（按底图标识去重，避免缩略图/高清图双 <img> 重复计数）。
- *  只统计 rc_gen_image 生成产物，避免把参考图缩略图算成生成图 */
-async function countGeneratedImages(page) {
+/** 读取页面上生成图的展示顺序（底图标识，去重，保留首次出现顺序）。
+ *  只统计 rc_gen_image 生成产物，避免把参考图缩略图算成生成图。 */
+async function readGeneratedDomKeys(page) {
   return await page.evaluate(() => {
     const keyOf = (src) => {
       try {
@@ -417,13 +427,25 @@ async function countGeneratedImages(page) {
         return String(src).replace(/~tplv[^/]*/g, '').split('?')[0];
       }
     };
-    const keys = new Set();
+    const seen = new Set();
+    const keys = [];
     document.querySelectorAll('img[src*="rc_gen_image"]').forEach((img) => {
       const src = img.getAttribute('src') || img.currentSrc || '';
-      if (src) keys.add(keyOf(src));
+      if (!src) return;
+      const key = keyOf(src);
+      if (!seen.has(key)) {
+        seen.add(key);
+        keys.push(key);
+      }
     });
-    return keys.size;
-  }).catch(() => 0);
+    return keys;
+  }).catch(() => []);
+}
+
+/** 统计页面上已生成图片的数量（按底图标识去重，避免缩略图/高清图双 <img> 重复计数）。
+ *  只统计 rc_gen_image 生成产物，避免把参考图缩略图算成生成图 */
+async function countGeneratedImages(page) {
+  return (await readGeneratedDomKeys(page)).length;
 }
 
 /** 解析预期生成张数：正整数且 1..20 合法，否则返回 0（表示未知） */
