@@ -20,6 +20,14 @@ function fmtTime(value?: string): string {
   return formatDateTime(value) || '—'
 }
 
+/** 本地自然日 YYYY-MM-DD（与后端 local_today_date 对齐） */
+function localToday(): string {
+  const d = new Date()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${d.getFullYear()}-${m}-${day}`
+}
+
 export default function AccountsPage() {
   const { t } = useI18n()
   const [accounts, setAccounts] = useState<Account[]>([])
@@ -177,6 +185,7 @@ export default function AccountsPage() {
           <tbody>
             {accounts.map((a) => {
               const overThreshold = (a.image_threshold ?? 0) > 0 && (a.verified_images ?? 0) >= (a.image_threshold ?? 0)
+              const quotaExhaustedToday = !!a.quota_exhausted_on && a.quota_exhausted_on === localToday()
               return (
                 <tr
                   key={a.id}
@@ -207,6 +216,14 @@ export default function AccountsPage() {
                     {overThreshold && (
                       <span style={{ marginLeft: '6px', fontSize: '11px', background: '#fef3c7', color: '#92400e', border: '1px solid #fcd34d', borderRadius: '4px', padding: '2px 6px' }}>
                         {t('accounts.overThreshold')}
+                      </span>
+                    )}
+                    {quotaExhaustedToday && (
+                      <span
+                        title={t('accounts.quotaExhaustedHint')}
+                        style={{ marginLeft: '6px', fontSize: '11px', background: '#fee2e2', color: '#991b1b', border: '1px solid #fca5a5', borderRadius: '4px', padding: '2px 6px' }}
+                      >
+                        {t('accounts.quotaExhausted')}
                       </span>
                     )}
                   </td>

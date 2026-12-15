@@ -651,6 +651,12 @@ enum WaitOutcome {
     Interrupted,
 }
 
+/** 单轮失败类别：额度用完可换账号重试；其他失败按原状态落地 */
+enum RoundFailure {
+    Failed,
+    QuotaExhausted,
+}
+
 /** 生成一次性 request_id（每次 send 一个新的），用于把 sidecar 的迟到结果与当前等待关联 */
 fn new_request_id() -> String {
     static REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1064,6 +1070,7 @@ fn classify_gen_failure(reason: &str) -> (&'static str, &'static str) {
     match reason {
         "login_required" => ("needs_manual_intervention", "登录失效，请在可见浏览器中手动登录后继续"),
         "captcha_required" => ("needs_manual_intervention", "需要验证码/人机验证，请在可见浏览器中手动完成后继续"),
+        "quota_exhausted" => ("needs_manual_intervention", "豆包提示今日免费额度已用完，请切换账号或明日继续"),
         "upload_input_not_found" | "submit_button_not_found" | "textbox_not_found" | "submit_click_failed" => {
             ("needs_manual_intervention", "未找到页面关键元素或点击被遮挡，请关闭页面中的遮罩后继续")
         }
@@ -1124,6 +1131,22 @@ async fn execute_task_inner(app: AppHandle, scheduler: Arc<Scheduler>, task: Tas
     let user_data_dir = ctx.user_data_dir.clone();
     let project_root = ctx.project_root.clone();
     let prompt_path = ctx.prompt_path.clone();
+
+    // 绑定账号今日额度已用完（例如排队中的任务）：先换号再启动浏览器，当天不再使用旧账号
+    let (account_id, user_data_dir) = if account_quota_exhausted(account_id) {
+        match switch_account_after_quota(&app, &scheduler, event_rx, tid, account_id).await {
+            Some(new_id) => {
+                let dir = load_task_context(tid).map(|c| c.user_data_dir).unwrap_or(user_data_dir);
+                (new_id, dir)
+            }
+            None => {
+                scheduler.release();
+                return;
+            }
+        }
+    } else {
+        (account_id, user_data_dir)
+    };
 
     // 2. 启动可见浏览器（每账号独立 userDataDir）
     set_task_status(&app, tid, "preparing", "启动可见浏览器…");
@@ -1562,6 +1585,41 @@ fn account_over_threshold(conn: &rusqlite::Connection, account_id: i64) -> bool 
     }
 }
 
+/** 本地自然日（YYYY-MM-DD）：豆包额度按账号当天恢复，跨天后自动重新可用 */
+pub(crate) fn local_today_date() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+/** 该账号今日是否已被豆包提示「免费额度已用完」（当天不再使用，次日自动恢复） */
+pub(crate) fn account_quota_exhausted_today(conn: &rusqlite::Connection, account_id: i64) -> bool {
+    conn.query_row(
+        "SELECT quota_exhausted_on FROM accounts WHERE id = ?1",
+        [account_id],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .map(|d| d.trim() == local_today_date())
+    .unwrap_or(false)
+}
+
+/** 记录账号今日额度已用完（持久化日期，重启后仍然生效） */
+fn mark_account_quota_exhausted(account_id: i64) {
+    if let Ok(conn) = get_connection() {
+        let today = local_today_date();
+        let _ = conn.execute(
+            "UPDATE accounts SET quota_exhausted_on = ?1 WHERE id = ?2",
+            rusqlite::params![today, account_id],
+        );
+        let _ = db_write_log(
+            &conn,
+            None,
+            "warn",
+            &format!("账号 {} 今日图片生成免费额度已用完，今天不再使用该账号（{}），次日自动恢复", account_id, today),
+        );
+    }
+}
+
 /** 生图成功提交后累计账号提交次数（不重复计数 resume 的页面探测路径） */
 fn bump_account_submit_count(account_id: i64) {
     if let Ok(conn) = get_connection() {
@@ -1604,9 +1662,10 @@ fn auto_pick_account_id_tx(conn: &rusqlite::Connection) -> Result<i64, String> {
         .filter_map(|r| r.ok())
         .collect();
     // 有效额度（自定义总额度 > 全局每日默认）过滤；全局默认每日额度按本地自然日统计
+    // 豆包已提示今日额度用完的账号同样排除（当天不再使用，次日自动恢复）
     let over_ids: std::collections::HashSet<i64> = candidate_ids
         .iter()
-        .filter(|&&id| account_over_threshold(conn, id))
+        .filter(|&&id| account_over_threshold(conn, id) || account_quota_exhausted_today(conn, id))
         .copied()
         .collect();
     let eligible: Vec<i64> = candidate_ids
@@ -1615,7 +1674,7 @@ fn auto_pick_account_id_tx(conn: &rusqlite::Connection) -> Result<i64, String> {
         .collect();
 
     if eligible.is_empty() {
-        return Err("没有可用账号：全部未登录或已达额度上限（自定义或默认每日额度），请调整额度或登录账号".to_string());
+        return Err("没有可用账号：全部未登录、已达额度上限或今日额度已用完，请调整额度、登录账号或明日再试".to_string());
     }
 
     let cursor: i64 = conn
@@ -1683,7 +1742,15 @@ async fn run_rounds_loop(
     first_round: i64,
     total_rounds: i64,
 ) -> bool {
+    let mut account_id = account_id;
     let mut round_number = first_round;
+    // 绑定账号今日额度已用完（例如上次暂停后继续）：先尝试换号，再开始本轮
+    if account_quota_exhausted(account_id) {
+        match switch_account_after_quota(app, scheduler, event_rx, tid, account_id).await {
+            Some(new_id) => account_id = new_id,
+            None => return false,
+        }
+    }
     while round_number <= total_rounds {
         // 账号阈值检查：达到用户自定义阈值时暂停当前任务（不是平台额度限制）
         if pause_if_account_threshold_reached(app, tid, account_id) {
@@ -1707,7 +1774,17 @@ async fn run_rounds_loop(
                 set_task_status(app, tid, "failed", "本轮未成功下载任何图片");
                 return false;
             }
-            Err(()) => return false,
+            Err(RoundFailure::QuotaExhausted) => {
+                // 该账号已被标记为今日额度用完：换号后重试同一轮
+                match switch_account_after_quota(app, scheduler, event_rx, tid, account_id).await {
+                    Some(new_id) => {
+                        account_id = new_id;
+                        continue;
+                    }
+                    None => return false,
+                }
+            }
+            Err(RoundFailure::Failed) => return false,
         }
         // step 模式：每轮完成后暂停，等待用户手动进行下一轮
         if round_number < total_rounds && setting_execution_mode() == "step" {
@@ -1728,6 +1805,143 @@ async fn run_rounds_loop(
 
     complete_task(app, tid);
     true
+}
+
+/** 账号今日额度是否已用完（读数据库；打开数据库失败视为未用完） */
+fn account_quota_exhausted(account_id: i64) -> bool {
+    get_connection()
+        .map(|conn| account_quota_exhausted_today(&conn, account_id))
+        .unwrap_or(false)
+}
+
+/**
+ * 账号今日额度已用完后的换号：
+ *   关闭旧账号浏览器 → 轮换选择新账号 → 任务改绑新账号 → 启动新账号浏览器。
+ * 成功返回新账号 id；没有可用账号或启动失败时暂停任务并返回 None。
+ */
+async fn switch_account_after_quota(
+    app: &AppHandle,
+    scheduler: &Scheduler,
+    event_rx: &mut mpsc::UnboundedReceiver<serde_json::Value>,
+    tid: i64,
+    old_account_id: i64,
+) -> Option<i64> {
+    // 用户已暂停/取消：不再执行换号
+    if scheduler.control_state(tid) != ControlState::Running {
+        finish_interrupted(scheduler, tid, None, "换号前任务已被暂停/取消");
+        return None;
+    }
+    // 1. 关闭旧账号浏览器（当天不再使用该账号）
+    let stop_request = new_request_id();
+    match scheduler.send_sidecar_cmd(serde_json::json!({
+        "cmd": "stop_browser",
+        "task_id": tid,
+        "request_id": stop_request,
+        "account_id": old_account_id,
+    })) {
+        Ok(()) => {
+            if let WaitOutcome::Timeout =
+                wait_result(event_rx, "stop_browser", &stop_request, 30, scheduler, tid).await
+            {
+                log_round_warn(tid, "关闭额度用完账号的浏览器超时，继续切换账号");
+            }
+            if scheduler.control_state(tid) != ControlState::Running {
+                finish_interrupted(scheduler, tid, None, "换号过程中任务被暂停/取消");
+                return None;
+            }
+        }
+        Err(e) => log_round_warn(tid, &format!("关闭额度用完账号的浏览器失败: {}", e)),
+    }
+
+    // 2. 选择下一个可用账号（auto_pick 已排除今日额度用完 / 未登录 / 达阈值）
+    let (new_id, user_data_dir) = {
+        let conn = match get_connection() {
+            Ok(c) => c,
+            Err(e) => {
+                set_task_status(
+                    app,
+                    tid,
+                    "needs_manual_intervention",
+                    &format!("账号 {} 今日额度已用完，读取账号列表失败：{}", old_account_id, e),
+                );
+                return None;
+            }
+        };
+        let new_id = match auto_pick_account_id(&conn) {
+            Ok(id) => id,
+            Err(e) => {
+                set_task_status(
+                    app,
+                    tid,
+                    "needs_manual_intervention",
+                    &format!(
+                        "账号 {} 今日额度已用完，且没有其他可用账号（{}）。请添加/登录其他账号，或明日继续",
+                        old_account_id, e
+                    ),
+                );
+                return None;
+            }
+        };
+        let dir: String = conn
+            .query_row("SELECT user_data_dir FROM accounts WHERE id = ?1", [new_id], |r| r.get(0))
+            .unwrap_or_default();
+        let now = Utc::now().to_rfc3339();
+        let _ = conn.execute(
+            "UPDATE tasks SET account_id = ?1, updated_at = ?2 WHERE id = ?3",
+            rusqlite::params![new_id, now, tid],
+        );
+        let _ = db_write_log(
+            &conn,
+            Some(tid),
+            "warn",
+            &format!("账号 {} 今日额度已用完，已切换到账号 {} 重试", old_account_id, new_id),
+        );
+        (new_id, dir)
+    };
+    if user_data_dir.trim().is_empty() {
+        set_task_status(
+            app,
+            tid,
+            "needs_manual_intervention",
+            &format!("账号 {} 的浏览器资料目录为空，无法启动，请先打开登录窗口登录", new_id),
+        );
+        return None;
+    }
+
+    // 3. 启动新账号浏览器
+    let start_request = new_request_id();
+    if let Err(e) = scheduler.send_sidecar_cmd(serde_json::json!({
+        "cmd": "start_browser",
+        "task_id": tid,
+        "request_id": start_request,
+        "account_id": new_id,
+        "user_data_dir": user_data_dir,
+    })) {
+        set_task_status(app, tid, "needs_manual_intervention", &format!("切换账号后启动浏览器失败：{}", e));
+        return None;
+    }
+    match wait_result(event_rx, "start_browser", &start_request, 90, scheduler, tid).await {
+        WaitOutcome::Result(v) if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) => {}
+        WaitOutcome::Result(_) => {
+            set_task_status(app, tid, "needs_manual_intervention", &format!("切换账号后启动浏览器失败（账号 {}）", new_id));
+            return None;
+        }
+        WaitOutcome::Timeout => {
+            set_task_status(app, tid, "needs_manual_intervention", &format!("切换账号后启动浏览器超时（账号 {}）", new_id));
+            return None;
+        }
+        WaitOutcome::Interrupted => {
+            finish_interrupted(scheduler, tid, None, "换号阶段被中断");
+            return None;
+        }
+    }
+    set_task_status(
+        app,
+        tid,
+        "preparing",
+        &format!("账号 {} 今日额度已用完，已切换到账号 {} 重试", old_account_id, new_id),
+    );
+    Some(new_id)
 }
 
 /** 标记任务完成（写入完成时间与汇总日志，广播事件） */
@@ -1771,7 +1985,7 @@ async fn run_single_round(
     project_root: &std::path::Path,
     prompt_path: Option<&str>,
     round_number: i64,
-) -> Result<i64, ()> {
+) -> Result<i64, RoundFailure> {
     // 每轮开始重新读取提示词，本轮内固定。
     // 文件夹工作流优先使用该文件夹自己的提示词（folder_profiles.json），否则用项目提示词。
     let folder_scope = load_folder_scope(tid);
@@ -1853,7 +2067,7 @@ async fn run_single_round(
                 set_task_status(app, tid, "needs_manual_intervention",
                     &format!("发送扫描命令失败，已达最大重试次数（{}），已暂停", max_retries));
                 let _ = app.emit("retry-exhausted", serde_json::json!({ "task_id": tid, "stage": "scan", "max_retries": max_retries }));
-                return Err(());
+                return Err(RoundFailure::Failed);
             }
             continue;
         }
@@ -1869,12 +2083,12 @@ async fn run_single_round(
                     set_task_status(app, tid, "needs_manual_intervention",
                         &format!("参考图扫描达到最大重试次数（{}），已暂停。检查网络后点「继续执行」", max_retries));
                     let _ = app.emit("retry-exhausted", serde_json::json!({ "task_id": tid, "stage": "scan", "max_retries": max_retries }));
-                    return Err(());
+                    return Err(RoundFailure::Failed);
                 }
             }
             WaitOutcome::Interrupted => {
                 finish_interrupted(scheduler, tid, None, "抽取参考图阶段被中断");
-                return Err(());
+                return Err(RoundFailure::Failed);
             }
         }
     };
@@ -1883,13 +2097,13 @@ async fn run_single_round(
     if !scan_ok {
         let reason = scan_res.get("reason").and_then(|v| v.as_str()).unwrap_or("unknown");
         set_task_status(app, tid, "failed", &format!("参考图片抽取失败: {}", reason));
-        return Err(());
+        return Err(RoundFailure::Failed);
     }
     let selected: Vec<serde_json::Value> = scan_res
         .get("selected").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     if selected.is_empty() {
         set_task_status(app, tid, "failed", "本轮未抽取到任何参考图片");
-        return Err(());
+        return Err(RoundFailure::Failed);
     }
 
     // 持久化 image_pool_records + 写日志
@@ -1924,7 +2138,7 @@ async fn run_single_round(
     let output_dir = allocate_round_dir(&task_output_root);
     if let Err(e) = std::fs::create_dir_all(&output_dir) {
         set_task_status(app, tid, "failed", &format!("创建输出目录失败: {}", e));
-        return Err(());
+        return Err(RoundFailure::Failed);
     }
     if let Err(e) = std::fs::write(output_dir.join("prompt.txt"), &prompt) {
         eprintln!("[调度器] 写入 prompt.txt 失败: {}", e);
@@ -1942,7 +2156,7 @@ async fn run_single_round(
             Ok(c) => c,
             Err(e) => {
                 set_task_status(app, tid, "failed", &format!("打开数据库失败: {}", e));
-                return Err(());
+                return Err(RoundFailure::Failed);
             }
         };
         let now = Utc::now().to_rfc3339();
@@ -1962,7 +2176,7 @@ async fn run_single_round(
             "confirm_selection",
             "已抽取本轮参考图，等待人工确认后继续上传",
         );
-        return Err(());
+        return Err(RoundFailure::Failed);
     }
 
     // 4. uploading/submitting/generating：通过 sidecar 上传、提交、等待生成
@@ -1997,7 +2211,7 @@ async fn run_single_round(
     }
     if let Err(e) = scheduler.send_sidecar_cmd(gen_cmd) {
         set_task_status(app, tid, "failed", &format!("发送生图命令失败: {}", e));
-        return Err(());
+        return Err(RoundFailure::Failed);
     }
     set_task_status(app, tid, "submitting", "已提交，等待生成完成");
     let gen_res = match wait_result(event_rx, "generate_images", &generate_request_id, 300, scheduler, tid).await {
@@ -2010,11 +2224,11 @@ async fn run_single_round(
                 );
             }
             set_task_status(app, tid, "needs_manual_intervention", "等待生图超时（已提交，可能仍在生成），请检查浏览器后点「继续执行」");
-            return Err(());
+            return Err(RoundFailure::Failed);
         }
         WaitOutcome::Interrupted => {
             finish_interrupted(scheduler, tid, Some(round_id), "生成等待阶段被中断");
-            return Err(());
+            return Err(RoundFailure::Failed);
         }
     };
     // 人工确认节点 2/3：上传完成且提示词已填，等待确认后再提交
@@ -2026,12 +2240,30 @@ async fn run_single_round(
             "confirm_before_submit",
             "参考图已上传、提示词已填写，等待人工确认后提交",
         );
-        return Err(());
+        return Err(RoundFailure::Failed);
     }
     let gen_ok = gen_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     if !gen_ok {
         let reason = gen_res.get("reason").and_then(|v| v.as_str()).unwrap_or("unknown");
         let msg = gen_res.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        // 豆包今日免费额度用完：持久化账号状态并交给 run_rounds_loop 换号重试同一轮
+        if reason == "quota_exhausted" {
+            if let Ok(conn) = get_connection() {
+                let _ = conn.execute(
+                    "UPDATE task_rounds SET status = 'failed', failure_reason = ?1, completed_at = ?2 WHERE id = ?3",
+                    rusqlite::params![format!("quota_exhausted: {}", msg), Utc::now().to_rfc3339(), round_id],
+                );
+                let _ = db_write_log(
+                    &conn,
+                    Some(tid),
+                    "warn",
+                    &format!("账号 {} 今日图片生成免费额度已用完，准备切换账号重试本轮{}", account_id,
+                        if msg.is_empty() { String::new() } else { format!("（{}）", msg) }),
+                );
+            }
+            mark_account_quota_exhausted(account_id);
+            return Err(RoundFailure::QuotaExhausted);
+        }
         let (status, log) = classify_gen_failure(reason);
         if let Ok(conn) = get_connection() {
             let _ = conn.execute(
@@ -2041,7 +2273,7 @@ async fn run_single_round(
             let _ = db_write_log(&conn, Some(tid), "error", &format!("生图未完成（{}）: {} {}", reason, msg, log));
         }
         set_task_status(app, tid, status, &format!("生图未完成（{}）: {} {}", reason, msg, log));
-        return Err(());
+        return Err(RoundFailure::Failed);
     }
 
     // 生图已确认提交（generate_images 成功）：累计账号提交次数
@@ -2064,7 +2296,7 @@ async fn run_single_round(
     .await
     {
         Some(n) => Ok(n),
-        None => Err(()),
+        None => Err(RoundFailure::Failed),
     }
 }
 
@@ -2715,6 +2947,20 @@ async fn resume_task_inner(app: &AppHandle, scheduler: &Arc<Scheduler>, tid: i64
     let project_id = task.project_id.unwrap_or(0);
     let total_rounds = task.total_rounds.unwrap_or(0).max(1);
 
+    // 绑定账号今日额度已用完：换号后从本轮重新执行（旧对话页属于旧账号，继续探测没有意义）
+    if account_quota_exhausted(account_id) {
+        match switch_account_after_quota(app, scheduler, event_rx, tid, account_id).await {
+            Some(_) => {
+                drop(rx_guard);
+                if let Ok(task2) = load_task_by_id(tid) {
+                    execute_task(app.clone(), scheduler.clone(), task2).await;
+                }
+            }
+            None => {}
+        }
+        return Ok(());
+    }
+
     set_task_status(app, tid, "generating", "继续执行：先检查页面状态");
 
     let resume_request_id = new_request_id();
@@ -2760,6 +3006,24 @@ async fn resume_task_inner(app: &AppHandle, scheduler: &Arc<Scheduler>, tid: i64
     if !ok {
         let reason = res.get("reason").and_then(|v| v.as_str()).unwrap_or("unknown");
         let msg = res.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        if reason == "quota_exhausted" {
+            // 豆包今日免费额度用完：标记账号，换号后从本轮重新执行
+            mark_account_quota_exhausted(account_id);
+            if let Ok(conn) = get_connection() {
+                let _ = conn.execute(
+                    "UPDATE task_rounds SET failure_reason = ?1 WHERE id = ?2",
+                    rusqlite::params![format!("quota_exhausted: {}", msg), round_id],
+                );
+            }
+            let switched = switch_account_after_quota(app, scheduler, event_rx, tid, account_id).await;
+            drop(rx_guard);
+            if switched.is_some() {
+                if let Ok(task2) = load_task_by_id(tid) {
+                    execute_task(app.clone(), scheduler.clone(), task2).await;
+                }
+            }
+            return Ok(());
+        }
         if reason == "generation_timeout" {
             // 已提交但未出图：后续继续必须重新探测页面，不能再次自动点击发送
             clear_interrupted_status(tid);

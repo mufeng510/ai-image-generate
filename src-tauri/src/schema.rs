@@ -29,6 +29,7 @@ pub fn create_tables(conn: &Connection) -> Result<(), Box<dyn std::error::Error>
             order_index INTEGER,
             persisted_verified_images INTEGER DEFAULT 0,
             persisted_completed_rounds INTEGER DEFAULT 0,
+            quota_exhausted_on TEXT,
             created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_accounts_name ON accounts(name);
@@ -205,6 +206,7 @@ fn migrate_inner(conn: &Connection) -> Result<(), Box<dyn std::error::Error>> {
     ensure_column(conn, "task_rounds", "expected_count", "INTEGER")?;
     ensure_column(conn, "accounts", "persisted_verified_images", "INTEGER DEFAULT 0")?;
     ensure_column(conn, "accounts", "persisted_completed_rounds", "INTEGER DEFAULT 0")?;
+    ensure_column(conn, "accounts", "quota_exhausted_on", "TEXT")?;
     ensure_column(conn, "execution_logs", "task_name", "TEXT")?;
     ensure_column(conn, "notifications", "task_name", "TEXT")?;
 
@@ -262,7 +264,7 @@ fn migrate_inner(conn: &Connection) -> Result<(), Box<dyn std::error::Error>> {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap_or(0);
     // 只提升，不回退：避免覆盖未来更高的版本号
-    let target: i64 = 8;
+    let target: i64 = 9;
     if current < target {
         conn.pragma_update(None, "user_version", target)?;
     }
@@ -336,6 +338,7 @@ mod tests {
         assert!(columns(&conn, "task_rounds").contains(&"output_dir".to_string()));
         assert!(columns(&conn, "task_rounds").contains(&"expected_count".to_string()));
         assert!(columns(&conn, "accounts").contains(&"order_index".to_string()));
+        assert!(columns(&conn, "accounts").contains(&"quota_exhausted_on".to_string()));
         assert!(columns(&conn, "projects").contains(&"expected_images_per_round".to_string()));
         // 回填：旧账号 order_index 应按 id 升序为 1..N
         let order: Vec<i64> = {
@@ -348,7 +351,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(order, vec![1, 2]);
-        assert_eq!(user_version(&conn), 8);
+        assert_eq!(user_version(&conn), 9);
     }
 
     #[test]
@@ -368,6 +371,6 @@ mod tests {
         assert!(columns(&conn, "projects").contains(&"gen_params_json".to_string()));
         assert!(columns(&conn, "projects").contains(&"expected_images_per_round".to_string()));
         assert!(columns(&conn, "task_rounds").contains(&"expected_count".to_string()));
-        assert_eq!(user_version(&conn), 8);
+        assert_eq!(user_version(&conn), 9);
     }
 }

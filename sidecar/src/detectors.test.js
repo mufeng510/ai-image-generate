@@ -8,7 +8,7 @@
 'use strict';
 
 const assert = require('assert');
-const { isCaptchaText } = require('./detectors');
+const { isCaptchaText, isQuotaExhaustedText } = require('./detectors');
 
 let passed = 0;
 let failed = 0;
@@ -65,6 +65,36 @@ const NORMAL_CASES = [
 for (const sample of NORMAL_CASES) {
     test(`不误判：「${sample}」`, () => {
         assert.strictEqual(isCaptchaText(sample), false);
+    });
+}
+
+console.log('\n生图额度用完检测用例：');
+
+const QUOTA_CASES = [
+    '今日图片生成免费额度已用完。开通订阅畅享更多额度。',
+    '图片生成免费额度已用完',
+    '今日免费额度已用完，明天再来吧',
+    '免费额度已用完，可开通订阅获取更多额度',
+];
+
+for (const sample of QUOTA_CASES) {
+    test(`命中额度用完：「${sample}」`, () => {
+        assert.strictEqual(isQuotaExhaustedText(sample), true);
+    });
+}
+
+const QUOTA_NORMAL_CASES = [
+    '有什么我能帮你的吗？',
+    '帮我写一段关于额度的提示词：预算有限',
+    '额度还剩余 5 次',
+    '免费额度已用完', // 没有图片生成/订阅旁证：不判定，避免命中用户自己的文案
+    '开通订阅畅享更多额度', // 没有「免费额度已用完」：不判定
+    '',
+];
+
+for (const sample of QUOTA_NORMAL_CASES) {
+    test(`不误判额度：「${sample}」`, () => {
+        assert.strictEqual(isQuotaExhaustedText(sample), false);
     });
 }
 

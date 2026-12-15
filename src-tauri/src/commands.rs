@@ -1494,6 +1494,33 @@ mod project_tests {
     }
 
     #[test]
+    fn auto_pick_skips_account_exhausted_today() {
+        let conn = memory_conn();
+        seed_account(&conn, 1, "used", "logged_in", None, 1);
+        seed_account(&conn, 2, "free", "logged_in", None, 2);
+        conn.execute(
+            "UPDATE accounts SET quota_exhausted_on = ?1 WHERE id = 1",
+            [crate::task_scheduler::local_today_date()],
+        )
+        .unwrap();
+
+        let pick1 = auto_pick_account_id(&conn).unwrap();
+        let pick2 = auto_pick_account_id(&conn).unwrap();
+        assert_eq!(pick1, 2);
+        assert_eq!(pick2, 2);
+    }
+
+    #[test]
+    fn auto_pick_reuses_account_exhausted_yesterday() {
+        let conn = memory_conn();
+        seed_account(&conn, 1, "yesterday", "logged_in", None, 1);
+        conn.execute("UPDATE accounts SET quota_exhausted_on = '2000-01-01' WHERE id = 1", [])
+            .unwrap();
+
+        assert_eq!(auto_pick_account_id(&conn).unwrap(), 1);
+    }
+
+    #[test]
     fn reorder_requires_all_accounts() {
         let conn = memory_conn();
         seed_account(&conn, 1, "a", "unknown", None, 1);
@@ -1660,7 +1687,8 @@ pub async fn account_list() -> Result<Vec<Account>, String> {
         .prepare(
             "SELECT a.id, a.name, a.user_data_dir, a.status, a.image_threshold, a.success_count, a.submit_count, a.last_used_at, a.created_at, a.order_index,
                     COALESCE(a.persisted_verified_images, 0) AS verified_images,
-                    COALESCE(a.persisted_completed_rounds, 0) AS completed_rounds
+                    COALESCE(a.persisted_completed_rounds, 0) AS completed_rounds,
+                    a.quota_exhausted_on
                FROM accounts a
               ORDER BY COALESCE(a.order_index, a.id) ASC, a.id ASC",
         )
@@ -1680,6 +1708,7 @@ pub async fn account_list() -> Result<Vec<Account>, String> {
                 order_index: row.get(9)?,
                 verified_images: row.get(10)?,
                 completed_rounds: row.get(11)?,
+                quota_exhausted_on: row.get(12)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -1813,6 +1842,7 @@ pub async fn account_add(name: String) -> Result<Account, String> {
         order_index: Some(next_order),
         verified_images: Some(0),
         completed_rounds: Some(0),
+        quota_exhausted_on: None,
     })
 }
 
@@ -2833,7 +2863,8 @@ pub async fn account_get(id: i64) -> Result<Option<Account>, String> {
     let mut stmt = conn.prepare(
         "SELECT a.id, a.name, a.user_data_dir, a.status, a.image_threshold, a.success_count, a.submit_count, a.last_used_at, a.created_at, a.order_index,
                 COALESCE(a.persisted_verified_images, 0) AS verified_images,
-                COALESCE(a.persisted_completed_rounds, 0) AS completed_rounds
+                COALESCE(a.persisted_completed_rounds, 0) AS completed_rounds,
+                a.quota_exhausted_on
            FROM accounts a
           WHERE a.id = ?1",
     ).map_err(|e| e.to_string())?;
@@ -2851,6 +2882,7 @@ pub async fn account_get(id: i64) -> Result<Option<Account>, String> {
             order_index: row.get(9)?,
             verified_images: row.get(10)?,
             completed_rounds: row.get(11)?,
+            quota_exhausted_on: row.get(12)?,
         })
     });
     match row {

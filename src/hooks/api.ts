@@ -66,6 +66,8 @@ export interface Account {
   verified_images?: number
   /** 成功完成的轮次数 */
   completed_rounds?: number
+  /** 豆包提示今日额度用完的本地日期（YYYY-MM-DD）；当天不再使用该账号 */
+  quota_exhausted_on?: string
 }
 
 export interface Task {

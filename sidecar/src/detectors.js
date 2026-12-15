@@ -22,4 +22,23 @@ function isCaptchaText(text) {
     return CAPTCHA_MARKERS.test(text || '');
 }
 
-module.exports = { CAPTCHA_MARKERS, isCaptchaText };
+/**
+ * 今日免费生图额度已用完的提示特征。
+ * 豆包原文：「今日图片生成免费额度已用完。开通订阅畅享更多额度。」
+ * 设计约束：宁可漏报（退化为等待超时），不可误报（误把正常生成判成额度用完）。
+ *   - 必须出现「免费额度已用完」；
+ *   - 单独出现该短语时还要求附近有订阅/更多额度类提示，避免命中用户自己写的提示词文本。
+ */
+const QUOTA_EXHAUSTED_MARKERS = /免费额度已用完/;
+const QUOTA_EXHAUSTED_HINTS = /开通订阅|订阅畅享|升级(会员|订阅)|更多额度|额度已用完[。.，,]?\s*开通/;
+
+/** 正文中是否出现「今日免费额度已用完」 */
+function isQuotaExhaustedText(text) {
+    const t = text || '';
+    if (!QUOTA_EXHAUSTED_MARKERS.test(t)) return false;
+    // 明确点名图片生成额度时直接判定；否则需要订阅/更多额度类旁证
+    if (/图片生成免费额度已用完|今日免费额度已用完/.test(t)) return true;
+    return QUOTA_EXHAUSTED_HINTS.test(t);
+}
+
+module.exports = { CAPTCHA_MARKERS, isCaptchaText, QUOTA_EXHAUSTED_MARKERS, isQuotaExhaustedText };

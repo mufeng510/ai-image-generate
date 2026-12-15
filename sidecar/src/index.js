@@ -38,7 +38,7 @@ const { scanFolders } = require('./scanner');
 const { ImagePool } = require('./pool');
 const { downloadImage } = require('./downloader');
 const { dismissPageOverlays, waitAndDismissOverlays, setLogger } = require('./overlays');
-const { isCaptchaText } = require('./detectors');
+const { isCaptchaText, isQuotaExhaustedText } = require('./detectors');
 const { chatIdFromUrl, deleteCurrentConversation } = require('./deleter');
 const { installResponseCapture, getCapturedImages, clearCaptured } = require('./response-capture');
 
@@ -455,7 +455,17 @@ function normalizeExpectedCount(value) {
   return Math.min(20, Math.floor(n));
 }
 
-/** 等待生成图片出现且数量稳定（或达到预期张数）；返回最终数量（0 = 超时未出现）；任务被中止时抛出 AbortError
+/** 页面正文是否出现「今日免费额度已用完」（只读可见文本，不点击） */
+async function isQuotaExhausted(page) {
+  const text = await page.locator('body').innerText().catch(() => '');
+  return isQuotaExhaustedText(text);
+}
+
+/**
+ * 等待生成图片出现且数量稳定（或达到预期张数）。
+ * 返回 { count, quotaExhausted }：count 为最终生成图数量（0 = 超时未出现）；
+ * quotaExhausted 表示页面出现「今日免费额度已用完」提示（count 可能为 0 或已出的部分张数）。
+ * 任务被中止时抛出 AbortError。
  *  预期张数已知时：达到 expectedCount 即视为完成；未达标但数量长时间不增长（避免豆包只出部分图时空等）也会收手。
  *  预期张数未知时：按"数量不再增长"判断（比旧版固定 2 次轮询更保守，等待更久一些）。 */
 async function waitForGeneration(page, timeoutMs, taskId, expectedCount) {
@@ -478,7 +488,7 @@ async function waitForGeneration(page, timeoutMs, taskId, expectedCount) {
       if (expected > 0 && count >= expected) {
         log('info', `已达到预期数量（${count}/${expected}），等待 2 秒让页面稳定…`);
         await page.waitForTimeout(2000);
-        return count;
+        return { count, quotaExhausted: false };
       }
       if (count === lastCount) {
         stablePolls += 1;
@@ -494,10 +504,17 @@ async function waitForGeneration(page, timeoutMs, taskId, expectedCount) {
     } else {
       stablePolls = 0;
     }
+    // 额度用完：没出图立即收手；已有部分图时再等 2 秒让页面稳定后按已出张数继续
+    if (await isQuotaExhausted(page)) {
+      log('warn', '页面提示今日图片生成免费额度已用完');
+      if (count <= 0) return { count: 0, quotaExhausted: true };
+      await page.waitForTimeout(2000);
+      return { count, quotaExhausted: true };
+    }
     lastCount = count;
     await page.waitForTimeout(2000);
   }
-  return lastCount <= 0 ? 0 : lastCount;
+  return { count: lastCount <= 0 ? 0 : lastCount, quotaExhausted: false };
 }
 
 /** URL 是否为豆包对话详情页（/chat/<id>），说明已经提交过 */
@@ -546,10 +563,16 @@ async function resumeGenerate(cmd) {
 
   if (isChatDetailUrl(url)) {
     // 已提交过：只等待生成完成，不再提交
+    if (await isQuotaExhausted(page)) {
+      return { ok: false, reason: 'quota_exhausted', images_found: 0, message: '豆包提示今日图片生成免费额度已用完。' };
+    }
     const timeoutMs = cmd.generation_timeout_ms || 180000;
-    const lastCount = await waitForGeneration(page, timeoutMs, cmd.task_id, cmd.expected_images);
-    if (lastCount > 0) {
-      return { ok: true, state: 'already_generated', images_found: lastCount };
+    const wait = await waitForGeneration(page, timeoutMs, cmd.task_id, cmd.expected_images);
+    if (wait.count > 0) {
+      return { ok: true, state: 'already_generated', images_found: wait.count };
+    }
+    if (wait.quotaExhausted) {
+      return { ok: false, reason: 'quota_exhausted', images_found: 0, message: '豆包提示今日图片生成免费额度已用完。' };
     }
     return { ok: false, reason: 'generation_timeout', images_found: 0, message: '等待生图超时，页面未出现生成图片。' };
   }
@@ -581,9 +604,12 @@ async function resumeGenerate(cmd) {
           }
         }
         const timeoutMs = cmd.generation_timeout_ms || 180000;
-        const lastCount = await waitForGeneration(page, timeoutMs, cmd.task_id, cmd.expected_images);
-        if (lastCount > 0) {
-          return { ok: true, state: 'already_generated', images_found: lastCount };
+        const wait = await waitForGeneration(page, timeoutMs, cmd.task_id, cmd.expected_images);
+        if (wait.count > 0) {
+          return { ok: true, state: 'already_generated', images_found: wait.count };
+        }
+        if (wait.quotaExhausted) {
+          return { ok: false, reason: 'quota_exhausted', images_found: 0, message: '豆包提示今日图片生成免费额度已用完。' };
         }
         return { ok: false, reason: 'generation_timeout', images_found: 0, message: '等待生图超时，页面未出现生成图片。' };
       }
@@ -805,6 +831,11 @@ async function generateImagesInner(cmd) {
   // 5. 提交（只提交一次；找不到按钮即停止，不盲目点击）
   // 提交前最后检查一次中止标记：用户已暂停/取消时绝不提交
   throwIfAborted(cmd.task_id);
+  // 提交前额度检查：页面已提示今日免费额度用完时不再提交（换账号由调度器负责）
+  if (await isQuotaExhausted(page)) {
+    await saveDiag('quota_exhausted');
+    return { ok: false, reason: 'quota_exhausted', message: '页面已提示今日图片生成免费额度已用完，本轮未提交。' };
+  }
   const submitBtn = await findSubmitButton(page);
   if (!submitBtn) {
     await saveDiag('submit_button_not_found');
@@ -829,11 +860,16 @@ async function generateImagesInner(cmd) {
   ctx.generatedChatId = chatIdFromUrl(page.url()) || ctx.generatedChatId;
   // 6. 等待生成完成：img[src*=rc_gen_image] 出现且数量稳定
   const genTimeoutMs = cmd.generation_timeout_ms || 180000;
-  const lastCount = await waitForGeneration(page, genTimeoutMs, cmd.task_id, cmd.expected_images);
-  if (lastCount <= 0) {
+  const wait = await waitForGeneration(page, genTimeoutMs, cmd.task_id, cmd.expected_images);
+  if (wait.count <= 0) {
+    if (wait.quotaExhausted) {
+      await saveDiag('quota_exhausted');
+      return { ok: false, reason: 'quota_exhausted', images_found: 0, message: '豆包提示今日图片生成免费额度已用完。' };
+    }
     await saveDiag('generation_timeout');
     return { ok: false, reason: 'generation_timeout', images_found: 0, message: '等待生图超时，页面未出现生成图片。' };
   }
+  const lastCount = wait.count;
 
   // 提交后页面通常跳到 /chat/<id>；记录会话 id，供删除会话阶段精确定位
   ctx.generatedChatId = chatIdFromUrl(page.url()) || ctx.generatedChatId;

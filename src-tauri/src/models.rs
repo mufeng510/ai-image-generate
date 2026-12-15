@@ -36,6 +36,8 @@ pub struct Account {
     pub verified_images: Option<i64>,
     /// 成功完成的轮次数（task_rounds.status='completed'）
     pub completed_rounds: Option<i64>,
+    /// 豆包提示「今日免费额度已用完」的本地日期（YYYY-MM-DD）；当天不再使用该账号，次日自动恢复
+    pub quota_exhausted_on: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
