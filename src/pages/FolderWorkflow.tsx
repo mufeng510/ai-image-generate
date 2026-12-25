@@ -5,7 +5,7 @@
  * 目录与批次状态由后端扫描/记录，本页只做展示与操作。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { useI18n } from '@/i18n'
@@ -75,6 +75,54 @@ const BATCH_STATUS_COLORS: Record<string, string> = {
   failed: '#dc2626',
 }
 
+// 组装勾选与「每组抽取张数」按项目保存在本机：离开页面/重启后保持不变，只有用户手动调整才会改变
+const SELECTED_STORAGE_PREFIX = 'folderWorkflow.selected.'
+const COUNTS_STORAGE_PREFIX = 'folderWorkflow.counts.'
+
+function loadSelected(projectId: number): Set<string> {
+  try {
+    const raw = localStorage.getItem(SELECTED_STORAGE_PREFIX + projectId)
+    if (!raw) return new Set()
+    const paths: unknown = JSON.parse(raw)
+    return new Set(Array.isArray(paths) ? paths.filter((p): p is string => typeof p === 'string') : [])
+  } catch {
+    return new Set()
+  }
+}
+
+function saveSelected(projectId: number, selected: Set<string>) {
+  try {
+    localStorage.setItem(SELECTED_STORAGE_PREFIX + projectId, JSON.stringify([...selected]))
+  } catch {
+    /* localStorage 不可用时忽略，仅影响下次进入时的勾选恢复 */
+  }
+}
+
+function loadCounts(projectId: number): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(COUNTS_STORAGE_PREFIX + projectId)
+    const obj: unknown = raw ? JSON.parse(raw) : null
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      const out: Record<string, number> = {}
+      for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+        if (typeof v === 'number' && Number.isInteger(v) && v >= 1) out[k] = v
+      }
+      return out
+    }
+  } catch {
+    /* 解析失败回退为空配置，全部文件夹默认每组 1 张 */
+  }
+  return {}
+}
+
+function saveCounts(projectId: number, counts: Record<string, number>) {
+  try {
+    localStorage.setItem(COUNTS_STORAGE_PREFIX + projectId, JSON.stringify(counts))
+  } catch {
+    /* localStorage 不可用时忽略，仅影响下次进入时的数量恢复 */
+  }
+}
+
 export default function FolderWorkflow({ projectId }: { projectId: number }) {
   const { t } = useI18n()
   const [folders, setFolders] = useState<WorkFolder[]>([])
@@ -97,10 +145,11 @@ export default function FolderWorkflow({ projectId }: { projectId: number }) {
   // 孤立文件夹（参考图里已不存在，可能改过名）→ 迁移目标
   const [migrateTargets, setMigrateTargets] = useState<Record<string, string>>({})
 
-  // 组装
-  const [selected, setSelected] = useState<Set<string>>(new Set())
-  const selectionInitialized = useRef(false)
+  // 组装：勾选完全由用户控制，不自动勾选/取消；从本机存储恢复
+  const [selected, setSelected] = useState<Set<string>>(() => loadSelected(projectId))
   const [groups, setGroups] = useState('1')
+  // 每个文件夹每组抽取的张数（默认 1），按项目保存在本机
+  const [counts, setCounts] = useState<Record<string, number>>(() => loadCounts(projectId))
 
   // 实况进度
   const [batchJob, setBatchJob] = useState<{ batchId: number; jobId: string } | null>(null)
@@ -136,20 +185,55 @@ export default function FolderWorkflow({ projectId }: { projectId: number }) {
     return () => window.clearInterval(timer)
   }, [folders, batches, load])
 
-  // 首次加载后默认全选有成片的文件夹
   useEffect(() => {
-    if (selectionInitialized.current || folders.length === 0) return
-    selectionInitialized.current = true
-    setSelected(new Set(folders.filter((f) => f.library_count > 0).map((f) => f.relative_path)))
+    saveSelected(projectId, selected)
+  }, [projectId, selected])
+
+  useEffect(() => {
+    saveCounts(projectId, counts)
+  }, [projectId, counts])
+
+  // 文件夹被重命名/迁移后清理已不存在的勾选与抽取数量（不存在的文件夹无法组装）。
+  // folders 为空时可能只是还没加载完，此时不动，避免把恢复的配置清掉。
+  useEffect(() => {
+    if (folders.length === 0) return
+    const paths = new Set(folders.map((f) => f.relative_path))
+    setSelected((prev) => {
+      const next = new Set([...prev].filter((p) => paths.has(p)))
+      return next.size === prev.size ? prev : next
+    })
+    setCounts((prev) => {
+      const next: Record<string, number> = {}
+      let changed = false
+      for (const [k, v] of Object.entries(prev)) {
+        if (paths.has(k)) next[k] = v
+        else changed = true
+      }
+      return changed ? next : prev
+    })
   }, [folders])
 
   const selectedFolders = useMemo(
     () => folders.filter((f) => selected.has(f.relative_path)),
     [folders, selected],
   )
+  const groupCount = Math.max(1, Number(groups) || 1)
+  // 每个勾选文件夹每组抽取张数（至少 1）
+  const perGroupOf = (rel: string) => Math.max(1, Math.floor(counts[rel] ?? 1) || 1)
   const maxGroups = selectedFolders.length
-    ? Math.min(...selectedFolders.map((f) => f.library_count))
+    ? Math.min(...selectedFolders.map((f) => Math.floor(f.library_count / perGroupOf(f.relative_path))))
     : 0
+  // 已勾选但成片数量不够（少于 组数 × 每组抽取张数）的文件夹：不能组装，避免批次悄悄少图片
+  const shortfall = selectedFolders.filter(
+    (f) => f.library_count < groupCount * perGroupOf(f.relative_path),
+  )
+  const shortfallLabels = shortfall
+    .map((f) => `${f.relative_path} (${f.library_count}/${groupCount * perGroupOf(f.relative_path)})`)
+    .join('、')
+  const plannedTotal = selectedFolders.reduce(
+    (sum, f) => sum + groupCount * perGroupOf(f.relative_path),
+    0,
+  )
   const orphans = folders.filter((f) => !f.in_references)
   const referenceFolders = folders.filter((f) => f.in_references)
 
@@ -299,9 +383,19 @@ export default function FolderWorkflow({ projectId }: { projectId: number }) {
     })
   }
 
+  const setPerGroup = (rel: string, value: string) => {
+    const n = Math.floor(Number(value))
+    const clamped = Number.isFinite(n) && n >= 1 ? n : 1
+    setCounts((prev) => (prev[rel] === clamped ? prev : { ...prev, [rel]: clamped }))
+  }
+
   const assemble = async () => {
     if (selected.size === 0) {
       setMessage(t('flow.selectFoldersFirst'))
+      return
+    }
+    if (shortfall.length > 0) {
+      setMessage(t('flow.insufficientImages', { n: groupCount, folders: shortfallLabels }))
       return
     }
     setBusy('assemble')
@@ -309,11 +403,10 @@ export default function FolderWorkflow({ projectId }: { projectId: number }) {
     setBatchLines([])
     let result
     try {
-      result = await livePhotoAssemble(
-        projectId,
-        Array.from(selected),
-        Math.max(1, Number(groups) || 1),
+      const perGroup = Object.fromEntries(
+        selectedFolders.map((f) => [f.relative_path, perGroupOf(f.relative_path)]),
       )
+      result = await livePhotoAssemble(projectId, Array.from(selected), groupCount, perGroup)
     } catch (e) {
       setMessage(t('flow.assembleFailed') + String(e))
       setBusy(null)
@@ -517,13 +610,39 @@ export default function FolderWorkflow({ projectId }: { projectId: number }) {
         <div style={{ fontSize: '14px', fontWeight: 600, marginBottom: '6px' }}>{t('flow.assemblyTitle')}</div>
         <div style={{ ...hintStyle, marginBottom: '12px' }}>{t('flow.assemblyHint')}</div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '12px' }}>
-          {folders.filter((f) => f.library_count > 0).map((folder) => (
-            <label key={folder.relative_path} style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', border: '1px solid #e5e5e5', borderRadius: '999px', padding: '4px 10px', cursor: 'pointer' }}>
-              <input type="checkbox" checked={selected.has(folder.relative_path)} onChange={() => toggleSelected(folder.relative_path)} />
-              {folder.relative_path}
-              <span style={{ color: '#9ca3af', fontSize: '11px' }}>{folder.library_count}</span>
-            </label>
-          ))}
+          {/* 始终显示全部文件夹：成片数量变化不会让勾选项消失，勾选状态保持 */}
+          {folders.filter((f) => f.in_references || f.library_count > 0).map((folder) => {
+            const checked = selected.has(folder.relative_path)
+            const empty = folder.library_count === 0
+            const perGroup = perGroupOf(folder.relative_path)
+            return (
+              <div
+                key={folder.relative_path}
+                style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', border: '1px solid #e5e5e5', borderRadius: '999px', padding: '4px 10px', opacity: empty && !checked ? 0.7 : 1 }}
+              >
+                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={checked} onChange={() => toggleSelected(folder.relative_path)} />
+                  {folder.relative_path}
+                  <span style={{ color: empty ? '#d97706' : '#9ca3af', fontSize: '11px' }}>{folder.library_count}</span>
+                </label>
+                {checked && (
+                  <span style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: '#6b7280', borderLeft: '1px solid #e5e5e5', paddingLeft: '8px' }}>
+                    {t('flow.perGroupLabel')}
+                    <input
+                      type="number"
+                      min={1}
+                      step={1}
+                      value={perGroup}
+                      onChange={(e) => setPerGroup(folder.relative_path, e.target.value)}
+                      title={t('flow.perGroupTitle')}
+                      style={{ width: '48px', padding: '2px 4px', border: '1px solid #d1d5db', borderRadius: '6px', fontSize: '12px' }}
+                    />
+                    {t('flow.perGroupUnit')}
+                  </span>
+                )}
+              </div>
+            )
+          })}
           {folders.every((f) => f.library_count === 0) && <span style={hintStyle}>{t('flow.needLibrary')}</span>}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
@@ -532,10 +651,18 @@ export default function FolderWorkflow({ projectId }: { projectId: number }) {
             <input type="number" min={1} value={groups} onChange={(e) => setGroups(e.target.value)} style={{ ...btnStyle, width: '72px', marginLeft: '6px' }} />
           </label>
           <span style={hintStyle}>{t('flow.maxGroups', { n: maxGroups })}</span>
-          <button onClick={assemble} disabled={busy === 'assemble' || selected.size === 0 || maxGroups === 0} style={{ ...primaryStyle, opacity: busy === 'assemble' || selected.size === 0 || maxGroups === 0 ? 0.5 : 1 }}>
+          {selectedFolders.length > 0 && (
+            <span style={hintStyle}>{t('flow.totalPreview', { n: plannedTotal })}</span>
+          )}
+          <button onClick={assemble} disabled={busy === 'assemble' || selected.size === 0 || shortfall.length > 0} style={{ ...primaryStyle, opacity: busy === 'assemble' || selected.size === 0 || shortfall.length > 0 ? 0.5 : 1 }}>
             {busy === 'assemble' ? t('flow.assembling') : t('flow.assembleAndGenerate')}
           </button>
         </div>
+        {shortfall.length > 0 && (
+          <div style={{ marginTop: '8px', fontSize: '12px', color: '#b91c1c' }}>
+            {t('flow.insufficientImages', { n: groupCount, folders: shortfallLabels })}
+          </div>
+        )}
         {batchJob && (
           <div style={{ marginTop: '12px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px', padding: '10px 12px', fontSize: '12px', color: '#92400e' }}>
             <div style={{ fontWeight: 600, marginBottom: '4px' }}>{t('flow.batchRunning')}</div>

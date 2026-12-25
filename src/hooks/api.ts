@@ -687,8 +687,15 @@ export async function libraryDeleteImage(project_id: number, folder: string, pat
   return invoke('library_delete_image', { project_id, folder, path })
 }
 
-export async function livePhotoAssemble(project_id: number, folders: string[], groups: number): Promise<AssembleResult> {
-  return invoke('live_photo_assemble', { project_id, folders, groups })
+/** 组装实况批次：folders 为参与文件夹，groups 为组数，
+ *  per_group 为「文件夹 → 每组抽取张数」（未指定的文件夹默认 1） */
+export async function livePhotoAssemble(
+  project_id: number,
+  folders: string[],
+  groups: number,
+  per_group?: Record<string, number>,
+): Promise<AssembleResult> {
+  return invoke('live_photo_assemble', { project_id, folders, groups, per_group })
 }
 
 export async function livePhotoBatches(project_id: number): Promise<Batch[]> {

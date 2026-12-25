@@ -14,7 +14,7 @@
 
 use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::commands::{
@@ -931,9 +931,11 @@ pub(crate) struct PlannedImage {
 }
 
 /// 纯函数：按文件夹顺序轮转规划一批图片。
-/// folders 必须已按展示顺序排好，每个文件夹的候选文件已排序。
+/// folders 必须已按展示顺序排好，每个文件夹的候选文件已排序；
+/// 每个元组为（相对路径，每组抽取张数，候选文件）。
+/// 每组内每个文件夹抽取对应张数，组数上限为各文件夹「剩余数量 ÷ 每组张数」的最小值。
 pub(crate) fn plan_assembly(
-    folders: &[(String, Vec<String>)],
+    folders: &[(String, i64, Vec<String>)],
     groups: i64,
 ) -> Result<(i64, Vec<PlannedImage>), String> {
     if folders.is_empty() {
@@ -942,22 +944,32 @@ pub(crate) fn plan_assembly(
     if groups < 1 {
         return Err("组数至少为 1".to_string());
     }
-    if let Some((rel, _)) = folders.iter().find(|(_, files)| files.is_empty()) {
+    if let Some((rel, _, _)) = folders.iter().find(|(_, _, files)| files.is_empty()) {
         return Err(format!("请先补这个文件夹：{}", rel));
     }
-    let max_groups = folders.iter().map(|(_, files)| files.len() as i64).min().unwrap_or(0);
+    let max_groups = folders
+        .iter()
+        .map(|(_, per_group, files)| (files.len() as i64) / (*per_group).max(1))
+        .min()
+        .unwrap_or(0);
     let actual = groups.min(max_groups);
     let mut items = Vec::new();
     let mut seq = 0i64;
     for group in 1..=actual {
-        for (folder, files) in folders {
-            seq += 1;
-            items.push(PlannedImage {
-                seq,
-                group_no: group,
-                folder: folder.clone(),
-                file_name: files[(group - 1) as usize].clone(),
-            });
+        for (folder, per_group, files) in folders {
+            for j in 0..*per_group {
+                seq += 1;
+                let idx = ((group - 1) * per_group + j) as usize;
+                if idx >= files.len() {
+                    return Err(format!("文件夹 {} 的成片不足，无法抽取第 {} 组", folder, group));
+                }
+                items.push(PlannedImage {
+                    seq,
+                    group_no: group,
+                    folder: folder.clone(),
+                    file_name: files[idx].clone(),
+                });
+            }
         }
     }
     Ok((actual, items))
@@ -1012,17 +1024,20 @@ fn batch_names_taken(conn: &rusqlite::Connection, root: &Path) -> BTreeSet<Strin
     set
 }
 
-/// 一组可用成片：library 下的文件夹 + 已排序的文件名。
-fn library_folder_files(root: &Path, rels: &[String]) -> Result<Vec<(String, Vec<String>)>, String> {
+/// 一组可用成片：library 下的文件夹 + 每组抽取张数 + 已排序的文件名。
+fn library_folder_files(
+    root: &Path,
+    allocs: &[(String, i64)],
+) -> Result<Vec<(String, i64, Vec<String>)>, String> {
     let mut out = Vec::new();
-    for rel in rels {
+    for (rel, per_group) in allocs {
         let rel = normalize_rel(rel)?;
         let dir = output_dir(root, LIBRARY_DIR, &rel);
         let files: Vec<String> = direct_images(&dir)
             .iter()
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
             .collect();
-        out.push((rel, files));
+        out.push((rel, *per_group, files));
     }
     Ok(out)
 }
@@ -1038,11 +1053,13 @@ fn all_library_rels(root: &Path) -> Vec<String> {
 
 /// 组装一批（可测试的核心实现）：把成片库里的图移动到 _livephoto/<批次>/，
 /// 顺序命名 001…，清单入库。任何一步移动失败都会尝试把已移动的文件移回原处。
+/// per_group：文件夹 → 每组抽取张数（未指定的文件夹默认 1）。
 pub(crate) fn assemble_batch_impl(
     root: &Path,
     project_id: i64,
     project_name: &str,
     folders: &[String],
+    per_group: &HashMap<String, i64>,
     groups: i64,
     conn: &rusqlite::Connection,
 ) -> Result<AssembleResult, String> {
@@ -1059,8 +1076,24 @@ pub(crate) fn assemble_batch_impl(
     }
     sort_folder_rels(&mut rels);
     rels.dedup();
-    let folder_files = library_folder_files(root, &rels)?;
-    let max_groups = folder_files.iter().map(|(_, f)| f.len() as i64).min().unwrap_or(0);
+    // 键与前端的相对路径一致，但统一归一化后匹配，容错大小写/斜杠差异
+    let mut per_group_norm: HashMap<String, i64> = HashMap::new();
+    for (rel, count) in per_group {
+        if *count < 1 {
+            return Err(format!("文件夹 {} 的每组抽取数量至少为 1", rel));
+        }
+        per_group_norm.insert(normalize_rel(rel)?, *count);
+    }
+    let allocs: Vec<(String, i64)> = rels
+        .iter()
+        .map(|rel| (rel.clone(), per_group_norm.get(rel).copied().unwrap_or(1)))
+        .collect();
+    let folder_files = library_folder_files(root, &allocs)?;
+    let max_groups = folder_files
+        .iter()
+        .map(|(_, per, f)| (f.len() as i64) / (*per).max(1))
+        .min()
+        .unwrap_or(0);
     let (actual_groups, plan) = plan_assembly(&folder_files, groups)?;
     let clamped = groups > actual_groups;
 
@@ -1180,13 +1213,15 @@ pub async fn live_photo_assemble(
     project_id: i64,
     folders: Vec<String>,
     groups: i64,
+    per_group: Option<HashMap<String, i64>>,
 ) -> Result<AssembleResult, String> {
     let root = project_root_by_id(project_id)?;
     let conn = get_connection()?;
     let project_name: String = conn
         .query_row("SELECT name FROM projects WHERE id = ?1", [project_id], |r| r.get(0))
         .map_err(|_| "项目不存在".to_string())?;
-    assemble_batch_impl(&root, project_id, &project_name, &folders, groups, &conn)
+    let per_group = per_group.unwrap_or_default();
+    assemble_batch_impl(&root, project_id, &project_name, &folders, &per_group, groups, &conn)
 }
 
 // ===== 批次记录 =====
@@ -1373,8 +1408,8 @@ mod tests {
     #[test]
     fn plan_assembly_round_robins_folders_in_order() {
         let folders = vec![
-            ("1-主图".to_string(), vec!["a1".into(), "a2".into(), "a3".into()]),
-            ("2-侧面".to_string(), vec!["b1".into(), "b2".into()]),
+            ("1-主图".to_string(), 1, vec!["a1".into(), "a2".into(), "a3".into()]),
+            ("2-侧面".to_string(), 1, vec!["b1".into(), "b2".into()]),
         ];
         let (groups, plan) = plan_assembly(&folders, 5).unwrap();
         assert_eq!(groups, 2, "组数取最小值");
@@ -1388,8 +1423,34 @@ mod tests {
     }
 
     #[test]
+    fn plan_assembly_takes_per_folder_counts_within_each_group() {
+        // 1-主图每组抽取 2 张，2-侧面每组抽取 3 张
+        let folders = vec![
+            ("1-主图".to_string(), 2, vec!["a1".into(), "a2".into(), "a3".into(), "a4".into()]),
+            ("2-侧面".to_string(), 3, vec!["b1".into(), "b2".into(), "b3".into(), "b4".into(), "b5".into(), "b6".into()]),
+        ];
+        let (groups, plan) = plan_assembly(&folders, 2).unwrap();
+        assert_eq!(groups, 2);
+        assert_eq!(plan.len(), 10, "2 组 ×（2+3）张");
+        let names: Vec<&str> = plan.iter().map(|p| p.file_name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["a1", "a2", "b1", "b2", "b3", "a3", "a4", "b4", "b5", "b6"]
+        );
+        assert!(plan[..5].iter().all(|p| p.group_no == 1));
+        assert!(plan[5..].iter().all(|p| p.group_no == 2));
+        // 组数上限受最大抽取数量限制：2-侧面剩余 6 ÷ 3 = 2 组
+        let (clamped, plan) = plan_assembly(&folders, 5).unwrap();
+        assert_eq!(clamped, 2);
+        assert_eq!(plan.len(), 10);
+    }
+
+    #[test]
     fn plan_assembly_blocks_on_empty_folder() {
-        let folders = vec![("1-主图".to_string(), vec!["a".into()]), ("2-侧面".to_string(), vec![])];
+        let folders = vec![
+            ("1-主图".to_string(), 1, vec!["a".into()]),
+            ("2-侧面".to_string(), 1, vec![]),
+        ];
         let err = plan_assembly(&folders, 1).unwrap_err();
         assert!(err.contains("请先补这个文件夹"), "{}", err);
         assert!(err.contains("2-侧面"), "{}", err);
@@ -1398,7 +1459,7 @@ mod tests {
     #[test]
     fn plan_assembly_rejects_no_folders_and_zero_groups() {
         assert!(plan_assembly(&[], 1).is_err());
-        let folders = vec![("a".to_string(), vec!["x".into()])];
+        let folders = vec![("a".to_string(), 1, vec!["x".into()])];
         assert!(plan_assembly(&folders, 0).is_err());
     }
 
@@ -1557,6 +1618,58 @@ mod tests {
     }
 
     #[test]
+    fn assemble_batch_takes_per_folder_counts_per_group() {
+        let root = temp_root("assemble-per-group");
+        let lib = root.join("output").join(LIBRARY_DIR);
+        for f in ["a1", "a2", "a3", "a4"] {
+            touch(&lib.join("1-主图").join(format!("{}.png", f)));
+        }
+        for f in ["b1", "b2", "b3"] {
+            touch(&lib.join("2-侧面").join(format!("{}.jpg", f)));
+        }
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::schema::create_tables(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, name, root_path, created_at, updated_at) VALUES (7, '兔耳帽', ?1, 't', 't')",
+            [root.to_string_lossy().to_string()],
+        )
+        .unwrap();
+
+        // 1-主图每组 2 张，2-侧面每组 3 张，1 组 → 共 5 张；顺序：a1 a2 b1 b2 b3
+        let mut per_group = HashMap::new();
+        per_group.insert("1-主图".to_string(), 2);
+        per_group.insert("2-侧面".to_string(), 3);
+        let result = assemble_batch_impl(
+            &root,
+            7,
+            "兔耳帽",
+            &["1-主图".to_string(), "2-侧面".to_string()],
+            &per_group,
+            1,
+            &conn,
+        )
+        .unwrap();
+
+        assert_eq!(result.total_images, 5);
+        let input = root.join("output").join(LIVEPHOTO_DIR).join(&result.name);
+        let names: Vec<String> = {
+            let mut v: Vec<String> = std::fs::read_dir(&input)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(names, vec!["001.png", "002.png", "003.jpg", "004.jpg", "005.jpg"]);
+        // 1-主图取走 2 张剩 2 张（a3、a4），2-侧面取走 3 张后为空
+        assert_eq!(direct_images(&lib.join("1-主图")).len(), 2);
+        assert!(direct_images(&lib.join("2-侧面")).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn assemble_batch_moves_in_folder_order_and_records_manifest() {
         let root = temp_root("assemble");
         let lib = root.join("output").join(LIBRARY_DIR);
@@ -1579,12 +1692,13 @@ mod tests {
             7,
             "兔耳帽",
             &["2-侧面".to_string(), "1-主图".to_string()],
+            &HashMap::new(),
             5,
             &conn,
         )
         .unwrap();
 
-        // 两个文件夹各至少 2 张 → 最多 2 组；顺序按数字前缀，与传入顺序无关
+        // 两个文件夹各至少 2 张 → 最多 2 组（每组抽取数量均为 1）；顺序按数字前缀，与传入顺序无关
         assert_eq!(result.groups, 2);
         assert_eq!(result.total_images, 4);
         assert!(result.clamped);
