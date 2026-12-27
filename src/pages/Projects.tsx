@@ -317,7 +317,12 @@ export default function ProjectsPage({ onOpenProject }: { onOpenProject: (projec
     const paths = Array.isArray(selected) ? selected : [selected]
     const subfolderRaw = await askText(t('msg.subfolderPrompt'), '')
     if (subfolderRaw === null) return
-    const subfolder = subfolderRaw.trim() || null
+    const subfolder = subfolderRaw.trim()
+    // references 根目录不再支持：子目录必填
+    if (!subfolder) {
+      notify(t('msg.subfolderRequired'))
+      return
+    }
     try {
       const result = await projectRefAdd(p.id!, paths, subfolder)
       await refreshReferenceData(p.id!)

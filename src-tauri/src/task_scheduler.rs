@@ -1246,36 +1246,6 @@ pub(crate) fn task_output_dir(output_root: &std::path::Path, task_name: &str) ->
     output_root.join(sanitize_dir_component(task_name))
 }
 
-/**
- * 任务清单：创建任务时落盘到任务文件夹根部，作为「文件夹即任务记录」的扫描入口。
- * 只读镜像，不参与调度；即使数据库行被清理，文件夹自己仍可描述这条任务。
- */
-pub(crate) fn write_task_meta(
-    project_root: &std::path::Path,
-    folder: &str,
-    tid: i64,
-    project_id: i64,
-    account_id: i64,
-    total_rounds: i64,
-    created_at: &str,
-) -> Result<std::path::PathBuf, String> {
-    let task_dir = task_output_dir(&project_root.join("output"), folder);
-    std::fs::create_dir_all(&task_dir).map_err(|e| format!("创建任务文件夹失败：{}", e))?;
-    let payload = serde_json::json!({
-        "schema": 1,
-        "task_id": tid,
-        "project_id": project_id,
-        "account_id": account_id,
-        "folder": folder,
-        "total_rounds": total_rounds,
-        "created_at": created_at,
-    });
-    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-    std::fs::write(task_dir.join("task.meta.json"), text)
-        .map_err(|e| format!("写入任务清单失败：{}", e))?;
-    Ok(task_dir)
-}
-
 /** 读取任务名称（输出目录命名用）；查询失败回落「任务」 */
 fn load_task_name(tid: i64) -> String {
     get_connection()

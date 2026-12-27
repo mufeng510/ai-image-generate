@@ -89,7 +89,7 @@ pub struct TaskImage {
 /// 参考图目录统计：一个直接包含图片的文件夹算一个抽取单元
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ReferenceFolder {
-    /// 相对项目 `references` 的路径，根目录为 "."
+    /// 相对项目 `references` 的子目录路径（根目录图片不算抽取单元，不在此列表中）
     pub relative_path: String,
     /// 绝对路径
     pub path: String,
@@ -100,7 +100,10 @@ pub struct ReferenceFolder {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProjectReferenceStats {
     pub references_root: String,
+    /// references 下全部图片（含根目录）
     pub total_images: i64,
+    /// 直接放在 references 根目录的图片数（不参与生成/组装，仅用于提示）
+    pub root_images: i64,
     pub folder_count: i64,
     pub folders: Vec<ReferenceFolder>,
 }
@@ -171,7 +174,7 @@ pub struct ReferenceItem {
     pub name: String,
     pub path: String,
     pub relative_path: String,
-    /// 相对 references 根目录的子文件夹，根目录为 "."
+    /// 相对 references 的子文件夹；直接位于根目录的图片为 "."（仅展示用，不参与生成）
     pub folder: String,
     pub size: i64,
     pub modified: Option<String>,

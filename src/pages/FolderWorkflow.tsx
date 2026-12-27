@@ -161,7 +161,8 @@ export default function FolderWorkflow({ projectId }: { projectId: number }) {
         projectWorkFolders(projectId),
         livePhotoBatches(projectId),
       ])
-      setFolders(folderList)
+      // 只支持 references 子目录；防御性过滤根目录（"."）条目
+      setFolders(folderList.filter((f) => f.relative_path !== '.'))
       setBatches(batchList)
     } catch (e) {
       setMessage(t('flow.loadFailed') + String(e))

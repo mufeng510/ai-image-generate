@@ -49,6 +49,7 @@ fn main() {
             commands::project_ref_detail,
             commands::project_ref_reveal,
             commands::project_ref_open,
+            commands::project_ref_import_xhs,
             commands::project_get,
             commands::account_list,
             commands::account_add,

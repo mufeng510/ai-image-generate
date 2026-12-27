@@ -847,19 +847,23 @@ pub(crate) fn is_supported_image(path: &std::path::Path) -> bool {
     }
 }
 
-/** 递归统计 references 下每个“直接包含图片”的文件夹 */
+/** 递归统计 references 下每个“直接包含图片”的子目录。
+ *  只支持子目录：references 根目录的图片不作为抽取单元，单独计入 root_images
+ *  （total_images 仍包含根目录图片，保持参考图页总数与实际文件一致）。 */
 pub(crate) fn scan_reference_stats(root: &std::path::Path) -> crate::models::ProjectReferenceStats {
     use crate::models::{ProjectReferenceStats, ReferenceFolder};
 
     let references_root = root.join("references");
     let mut folders: Vec<ReferenceFolder> = Vec::new();
     let mut total_images: i64 = 0;
+    let mut root_images: i64 = 0;
 
     fn walk(
         dir: &std::path::Path,
         references_root: &std::path::Path,
         folders: &mut Vec<ReferenceFolder>,
         total_images: &mut i64,
+        root_images: &mut i64,
     ) {
         let entries = match std::fs::read_dir(dir) {
             Ok(e) => e,
@@ -879,37 +883,44 @@ pub(crate) fn scan_reference_stats(root: &std::path::Path) -> crate::models::Pro
                 direct_images += 1;
             }
         }
+        let is_root = dir == references_root;
         if direct_images > 0 {
             *total_images += direct_images;
-            let relative_path = dir
-                .strip_prefix(references_root)
-                .map(|p| {
-                    if p.as_os_str().is_empty() {
-                        ".".to_string()
-                    } else {
-                        p.to_string_lossy().to_string()
-                    }
-                })
-                .unwrap_or_else(|_| dir.to_string_lossy().to_string());
-            folders.push(ReferenceFolder {
-                relative_path,
-                path: dir.to_string_lossy().to_string(),
-                image_count: direct_images,
-            });
+            if is_root {
+                // 根目录图片不参与生成/组装；只计数供前端提示
+                *root_images += direct_images;
+            } else {
+                let relative_path = dir
+                    .strip_prefix(references_root)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| dir.to_string_lossy().to_string());
+                folders.push(ReferenceFolder {
+                    relative_path,
+                    path: dir.to_string_lossy().to_string(),
+                    image_count: direct_images,
+                });
+            }
         }
         for sub in subdirs {
-            walk(&sub, references_root, folders, total_images);
+            walk(&sub, references_root, folders, total_images, root_images);
         }
     }
 
     if references_root.is_dir() {
-        walk(&references_root, &references_root, &mut folders, &mut total_images);
+        walk(
+            &references_root,
+            &references_root,
+            &mut folders,
+            &mut total_images,
+            &mut root_images,
+        );
     }
     folders.sort_by(|a, b| a.relative_path.to_lowercase().cmp(&b.relative_path.to_lowercase()));
 
     ProjectReferenceStats {
         references_root: references_root.to_string_lossy().to_string(),
         total_images,
+        root_images,
         folder_count: folders.len() as i64,
         folders,
     }
@@ -1174,7 +1185,11 @@ pub async fn project_ref_add(
 ) -> Result<serde_json::Value, String> {
     let root = project_root_by_id(id)?;
     let base = ensure_references(&root)?;
+    // 只支持子目录：references 根目录不再接收图片
     let rel = safe_subfolder(&subfolder.unwrap_or_default())?;
+    if rel.as_os_str().is_empty() {
+        return Err("必须指定 references 子目录（根目录不再支持）".to_string());
+    }
     let dest_dir = ensure_destination_within(&base, &rel)?;
     std::fs::create_dir_all(&dest_dir).map_err(|e| format!("创建子目录失败：{}", e))?;
 
@@ -1313,6 +1328,173 @@ pub async fn project_ref_open(id: i64, path: String) -> Result<(), String> {
     }
 }
 
+// ===== 小红书笔记图导入 =====
+
+/// 从文件名提取小红书页号：取文件名中最后一个纯数字段（`001_<笔记id>_01_封面` / `<id>-02`）。
+/// 只接受 1..=99，防止把 IMG_1234 这类普通图片集名误认成页号。
+fn parse_xhs_page(file_name: &str) -> Option<u32> {
+    let stem = std::path::Path::new(file_name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    for part in stem.rsplit(|c: char| c == '_' || c == '-' || c.is_whitespace()) {
+        let token = part.trim();
+        if token.is_empty() || !token.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        match token.parse::<u32>() {
+            Ok(n) if (1..=99).contains(&n) => return Some(n),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 页号 → 目标文件夹名：第 1 页为 `1-封面`，其余为 `N-NN`（如 `2-02`、`10-10`）。
+fn xhs_page_folder(page: u32) -> String {
+    if page == 1 {
+        "1-封面".to_string()
+    } else {
+        format!("{}-{:02}", page, page)
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct XhsImportResult {
+    pub added: i64,
+    /// 与目标已有文件同名而跳过的张数
+    pub skipped_existing: i64,
+    /// 本次涉及（含已存在）的页号文件夹，按页号排序
+    pub folders: Vec<String>,
+    /// 其中本次新建的文件夹
+    pub created_folders: Vec<String>,
+    /// 无法识别页号或复制失败的明细
+    pub skipped: Vec<String>,
+}
+
+fn collect_files_recursive(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if file_type.is_dir() {
+            collect_files_recursive(&path, out);
+        } else if file_type.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+fn import_xhs_images(
+    base: &std::path::Path,
+    source: &std::path::Path,
+) -> Result<XhsImportResult, String> {
+    let mut files = Vec::new();
+    collect_files_recursive(source, &mut files);
+    files.sort_by(|a, b| {
+        a.to_string_lossy()
+            .to_lowercase()
+            .cmp(&b.to_string_lossy().to_lowercase())
+    });
+
+    let mut added = 0i64;
+    let mut skipped_existing = 0i64;
+    let mut skipped: Vec<String> = Vec::new();
+    // page → 文件夹名；BTreeMap 保证导出时按页号升序
+    let mut folders = std::collections::BTreeMap::<u32, String>::new();
+    let mut created_folders = std::collections::BTreeMap::<u32, String>::new();
+    let mut prepared = std::collections::HashMap::<u32, std::path::PathBuf>::new();
+
+    for src in files {
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !is_supported_image(&src) {
+            continue; // 非图片（txt/json 等）直接忽略，不占跳过明细
+        }
+        let page = match parse_xhs_page(&name) {
+            Some(p) => p,
+            None => {
+                skipped.push(format!("{}：无法识别页号", name));
+                continue;
+            }
+        };
+        let folder = xhs_page_folder(page);
+        folders.insert(page, folder.clone());
+        let target_dir = match prepared.get(&page) {
+            Some(d) => d.clone(),
+            None => {
+                let target =
+                    ensure_destination_within(base, std::path::Path::new(&folder))?;
+                let existed = target.is_dir();
+                std::fs::create_dir_all(&target)
+                    .map_err(|e| format!("创建子目录失败：{}", e))?;
+                if !existed {
+                    created_folders.insert(page, folder.clone());
+                }
+                // 创建后再校验一次，落定最终路径（依然限定在 references 内）
+                let target =
+                    ensure_destination_within(base, std::path::Path::new(&folder))?;
+                prepared.insert(page, target.clone());
+                target
+            }
+        };
+        let dest = target_dir.join(&name);
+        if dest.symlink_metadata().is_ok() {
+            // 目标已有同名文件：一律跳过，不覆盖、不改名
+            skipped_existing += 1;
+            continue;
+        }
+        match std::fs::copy(&src, &dest) {
+            Ok(_) => added += 1,
+            Err(e) => skipped.push(format!("{}：复制失败（{}）", name, e)),
+        }
+    }
+
+    Ok(XhsImportResult {
+        added,
+        skipped_existing,
+        folders: folders.into_values().collect(),
+        created_folders: created_folders.into_values().collect(),
+        skipped,
+    })
+}
+
+/// 导入小红书笔记图：把下载目录里的图片按文件名页号复制到 references/1-封面、2-02…。
+/// 源目录保持不动；目标已有同名文件一律跳过。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn project_ref_import_xhs(
+    id: i64,
+    source_dir: String,
+) -> Result<XhsImportResult, String> {
+    let root = project_root_by_id(id)?;
+    let source = std::path::PathBuf::from(source_dir.trim());
+    if !source.is_dir() {
+        return Err(format!("源目录不存在或不是目录：{}", source.display()));
+    }
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("无法访问项目目录：{}", e))?;
+    let source_canon = source
+        .canonicalize()
+        .map_err(|e| format!("无法访问源目录：{}", e))?;
+    if source_canon.starts_with(&root_canon) {
+        return Err("源目录位于项目目录内：不能把项目自身当作下载源（会把 references 再次导入）".to_string());
+    }
+    if root_canon.starts_with(&source_canon) {
+        return Err("源目录包含项目目录：范围过大，会把项目自身也扫进来，请选择具体的下载目录".to_string());
+    }
+    let refs = ensure_references(&root)?;
+    import_xhs_images(&refs, &source_canon)
+}
+
 #[cfg(test)]
 mod project_tests {
     use super::*;
@@ -1347,10 +1529,12 @@ mod project_tests {
 
         let stats = scan_reference_stats(&dir);
 
+        // 根目录图片计入 total_images / root_images，但不再是抽取单元
         assert_eq!(stats.total_images, 4);
-        assert_eq!(stats.folder_count, 3);
-        let root = stats.folders.iter().find(|f| f.relative_path == ".").unwrap();
-        assert_eq!(root.image_count, 1);
+        assert_eq!(stats.root_images, 1);
+        assert_eq!(stats.folder_count, 2);
+        assert!(stats.folders.iter().all(|f| f.relative_path != "."));
+        assert!(stats.folders.iter().all(|f| f.relative_path != ""));
         let sub = stats
             .folders
             .iter()
@@ -1372,6 +1556,7 @@ mod project_tests {
         let dir = temp_project_dir("empty");
         let stats = scan_reference_stats(&dir);
         assert_eq!(stats.total_images, 0);
+        assert_eq!(stats.root_images, 0);
         assert_eq!(stats.folder_count, 0);
         assert!(stats.folders.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1588,6 +1773,107 @@ mod project_tests {
         assert!(validate_account_name("CON").is_err());
         assert!(validate_account_name("acc-生图-01").is_ok());
         assert_eq!(validate_account_name("  普通账号  ").unwrap(), "普通账号");
+    }
+
+    #[test]
+    fn parse_xhs_page_takes_last_numeric_segment() {
+        assert_eq!(
+            parse_xhs_page("001_6b30ce9b000000000a03d251_01_封面.jpg"),
+            Some(1)
+        );
+        assert_eq!(
+            parse_xhs_page("001_6b30ce9b000000000a03d251_02.jpg"),
+            Some(2)
+        );
+        assert_eq!(parse_xhs_page("6b30ce9b000000000a03d251-03.jpg"), Some(3));
+        assert_eq!(parse_xhs_page("001_a_05_封面 (2).jpg"), Some(5));
+        assert_eq!(parse_xhs_page("IMG_1234.jpg"), None);
+        assert_eq!(parse_xhs_page("封面.jpg"), None);
+        assert_eq!(parse_xhs_page("note.txt"), None);
+    }
+
+    #[test]
+    fn xhs_page_folder_matches_reference_layout() {
+        assert_eq!(xhs_page_folder(1), "1-封面");
+        assert_eq!(xhs_page_folder(2), "2-02");
+        assert_eq!(xhs_page_folder(9), "9-09");
+        assert_eq!(xhs_page_folder(10), "10-10");
+    }
+
+    #[test]
+    fn import_xhs_images_groups_by_page_and_skips_same_name() {
+        let project = temp_project_dir("xhs-import");
+        let refs = ensure_references(&project).unwrap();
+        let src = std::env::temp_dir().join(format!(
+            "ai-image-xhs-src-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&src).unwrap();
+
+        // 目标已有同名文件：1-封面 里放好 001 笔记的封面（内容 "old"）
+        std::fs::create_dir_all(refs.join("1-封面")).unwrap();
+        std::fs::write(
+            refs.join("1-封面")
+                .join("001_6b30ce9b000000000a03d251_01_封面.jpg"),
+            b"old"
+        )
+        .unwrap();
+
+        std::fs::write(
+            src.join("001_6b30ce9b000000000a03d251_01_封面.jpg"),
+            b"same-name"
+        )
+        .unwrap(); // 同名跳过，不覆盖
+        std::fs::write(src.join("001_6b30ce9b000000000a03d251_02.jpg"), b"a").unwrap();
+        std::fs::write(
+            src.join("002_6b30a290000000001300798d_01_封面.jpg"),
+            b"b"
+        )
+        .unwrap();
+        std::fs::write(src.join("002_6b30a290000000001300798d_02.jpg"), b"c").unwrap();
+        std::fs::write(src.join("随拍图片.jpg"), b"x").unwrap(); // 无法识别页号
+        std::fs::write(src.join("说明.txt"), b"note").unwrap(); // 非图片，忽略
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(
+            src.join("sub")
+                .join("003_6b30811d000000001b02860b_01_封面.jpg"),
+            b"d"
+        )
+        .unwrap(); // 子目录也扫描
+
+        let result = import_xhs_images(&refs, &src).unwrap();
+
+        assert_eq!(result.added, 4);
+        assert_eq!(result.skipped_existing, 1);
+        assert_eq!(result.folders, vec!["1-封面".to_string(), "2-02".to_string()]);
+        assert_eq!(result.created_folders, vec!["2-02".to_string()]);
+        assert_eq!(
+            result.skipped,
+            vec!["随拍图片.jpg：无法识别页号".to_string()]
+        );
+
+        // 同名跳过不覆盖：旧内容仍在
+        assert_eq!(
+            std::fs::read(
+                refs.join("1-封面")
+                    .join("001_6b30ce9b000000000a03d251_01_封面.jpg")
+            )
+            .unwrap(),
+            b"old"
+        );
+        assert!(refs
+            .join("2-02")
+            .join("001_6b30ce9b000000000a03d251_02.jpg")
+            .is_file());
+        assert!(refs
+            .join("1-封面")
+            .join("003_6b30811d000000001b02860b_01_封面.jpg")
+            .is_file());
+        assert!(!refs.join("3-03").exists(), "没有第 3 页图片就不应建 3-03");
+
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&src);
     }
 
     #[test]
@@ -2384,13 +2670,6 @@ pub async fn task_folder_delete_image(
     Ok(())
 }
 
-/** 生成任务名：项目名-日期（本地日期，如：奶瓶收纳盒生图-2026-11-06） */
-fn make_task_name(project_name: &str) -> String {
-    let trimmed = project_name.trim();
-    let base = if trimmed.is_empty() { "任务" } else { trimmed };
-    format!("{}-{}", base, Local::now().format("%Y-%m-%d"))
-}
-
 /**
  * 生成唯一任务文件夹名：项目名-日期-时分秒-毫秒。
  * 一条任务对应一个文件夹；毫秒冲突时递增后缀。
@@ -2431,32 +2710,36 @@ pub async fn task_create(
         .map_err(|_| "项目不存在".to_string())?;
     let project_root_buf = std::path::PathBuf::from(&project_root);
 
-    // 文件夹工作流：校验文件夹真实存在、位于 references 内且有直接图片
-    let folder_scope: Option<String> = match folder {
-        Some(raw) if !raw.trim().is_empty() => {
-            let rel = crate::workspace::normalize_rel(&raw)?;
-            let refs = canonical_references(&project_root_buf)?;
-            let dir = ensure_within(
-                &refs,
-                &refs.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
-            )?;
-            if !dir.is_dir() {
-                return Err(format!("参考文件夹不存在：{}", rel));
-            }
-            let count = std::fs::read_dir(&dir)
-                .map(|entries| {
-                    entries
-                        .flatten()
-                        .filter(|e| e.path().is_file() && is_supported_image(&e.path()))
-                        .count()
-                })
-                .unwrap_or(0);
-            if count == 0 {
-                return Err(format!("该文件夹没有参考图片：{}", rel));
-            }
-            Some(rel)
+    // 旧「不指定文件夹」的流程已停用：任务必须绑定 references 子目录。
+    let raw_folder = folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "必须指定参考文件夹（旧的不绑定文件夹的任务已停用）".to_string())?;
+
+    // 文件夹工作流（唯一入口）：校验文件夹真实存在、位于 references 内且有直接图片
+    let folder_scope: String = {
+        let rel = crate::workspace::normalize_rel(raw_folder)?;
+        let refs = canonical_references(&project_root_buf)?;
+        let dir = ensure_within(
+            &refs,
+            &refs.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
+        )?;
+        if !dir.is_dir() {
+            return Err(format!("参考文件夹不存在：{}", rel));
         }
-        _ => None,
+        let count = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.path().is_file() && is_supported_image(&e.path()))
+                    .count()
+            })
+            .unwrap_or(0);
+        if count == 0 {
+            return Err(format!("该文件夹没有参考图片：{}", rel));
+        }
+        rel
     };
 
     // 账号：显式优先（单次任务指定优先账号）；否则按列表顺序自动轮换（跳过未登录或已达阈值的账号）
@@ -2473,24 +2756,16 @@ pub async fn task_create(
         Some(_) => return Err("账号 id 非法，请传正整数或缺省（自动选择）".to_string()),
         None => crate::task_scheduler::auto_pick_account_id(&conn)?,
     };
-    let name = match &folder_scope {
-        Some(rel) => {
-            let base = std::path::Path::new(rel)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| rel.clone());
-            format!("{}-{}-{}", project_name.trim(), base, Local::now().format("%Y-%m-%d"))
-        }
-        None => make_task_name(&project_name),
-    };
+    let base = std::path::Path::new(&folder_scope)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| folder_scope.clone());
+    let name = format!("{}-{}-{}", project_name.trim(), base, Local::now().format("%Y-%m-%d"));
     // 文件夹任务的产物落在 output/待筛选/<参考文件夹>/ 下，唯一性在对应目录内判断
-    let task_output_root = match &folder_scope {
-        Some(rel) => project_root_buf
-            .join("output")
-            .join(crate::workspace::STAGING_DIR)
-            .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
-        None => project_root_buf.join("output"),
-    };
+    let task_output_root = project_root_buf
+        .join("output")
+        .join(crate::workspace::STAGING_DIR)
+        .join(folder_scope.replace('/', std::path::MAIN_SEPARATOR_STR));
     let folder_name = allocate_task_folder(&task_output_root, &project_name);
     let now = Utc::now().to_rfc3339();
     conn.execute(
@@ -2499,21 +2774,6 @@ pub async fn task_create(
     )
     .map_err(|e| e.to_string())?;
     let last_id = conn.last_insert_rowid();
-    // 旧流程的清单落盘失败则撤销任务行；文件夹工作流不往待筛选目录写清单文件
-    if folder_scope.is_none() {
-        if let Err(e) = task_scheduler::write_task_meta(
-            &project_root_buf,
-            &folder_name,
-            last_id,
-            project_id,
-            account_id,
-            total_rounds,
-            &now,
-        ) {
-            let _ = conn.execute("DELETE FROM tasks WHERE id = ?1", [last_id]);
-            return Err(e);
-        }
-    }
 
     // 创建即入队：开启调度闸门；队列空闲时调度器下一轮立即拣取该任务，
     // 已有任务执行中则保持 pending，按 created_at 顺序串行执行。
@@ -3289,8 +3549,7 @@ pub async fn live_photo_probe() -> Result<serde_json::Value, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{make_task_folder_name, make_task_name, allocate_task_folder, read_task_meta, count_round_images, task_folder_status, json_i64, csv_field, csv_cell, render_logs_csv, rewrite_path_prefix, validate_project_folder_name, delete_project_records, project_dependents, validate_project_dir_for_deletion, LogEntry};
-    use crate::task_scheduler;
+    use super::{make_task_folder_name, allocate_task_folder, read_task_meta, count_round_images, task_folder_status, json_i64, csv_field, csv_cell, render_logs_csv, rewrite_path_prefix, validate_project_folder_name, delete_project_records, project_dependents, validate_project_dir_for_deletion, LogEntry};
     use chrono::Utc;
 
     #[test]
@@ -3424,19 +3683,6 @@ mod tests {
     }
 
     #[test]
-    fn make_task_name_uses_trimmed_project_and_date() {
-        let name = make_task_name("  奶瓶收纳盒生图  ");
-        assert!(name.starts_with("奶瓶收纳盒生图-"));
-        assert_eq!(name.chars().count(), "奶瓶收纳盒生图-".chars().count() + 10);
-    }
-
-    #[test]
-    fn make_task_name_empty_falls_back_to_default() {
-        let name = make_task_name("   ");
-        assert!(name.starts_with("任务-"));
-    }
-
-    #[test]
     fn task_folder_name_includes_timestamp() {
         let a = make_task_folder_name("  奶瓶收纳盒生图  ");
         assert!(a.starts_with("奶瓶收纳盒生图-"));
@@ -3458,11 +3704,6 @@ mod tests {
         let second = allocate_task_folder(&output, "奶瓶收纳盒生图");
         assert_ne!(first, second, "已存在的目录名不能被再次分配");
         assert!(!output.join(&second).exists(), "分配结果必须尚未占用");
-        let meta = task_scheduler::write_task_meta(
-            &root, &second, 7, 3, 2, 1, "2026-11-24T00:00:00Z",
-        ).unwrap();
-        let text = std::fs::read_to_string(meta.join("task.meta.json")).unwrap();
-        assert!(text.contains("\"task_id\": 7"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -6,6 +6,7 @@
  * 规则（详见 docs/FOLDER_WORKFLOW.md）：
  *   - references/ 只读：任何产物都写到 output/ 下；
  *   - 生成按参考文件夹进行，每个文件夹有自己的提示词/参数（项目根 folder_profiles.json）；
+ *     只支持 references 子目录，根目录图片不参与任何流程；
  *   - 一轮生成的结果落在 output/待筛选/<文件夹>/，筛选后整体移动到 output/成片库/<文件夹>/；
  *   - 组装时按文件夹顺序轮转取图，移动到 output/_livephoto/<项目名-MMDD-hhmm>/，
  *     文件按 001… 顺序命名，清单写入数据库；
@@ -101,8 +102,11 @@ pub(crate) fn folder_profile(root: &Path, rel: &str) -> FolderProfile {
 pub(crate) fn normalize_rel(rel: &str) -> Result<String, String> {
     let trimmed = rel.trim().replace('\\', "/");
     let trimmed = trimmed.trim_matches('/');
-    if trimmed.is_empty() || trimmed == "." {
+    if trimmed.is_empty() {
         return Err("文件夹不能为空".to_string());
+    }
+    if trimmed == "." {
+        return Err("不支持参考图根目录，请选择子文件夹".to_string());
     }
     let mut parts: Vec<String> = Vec::new();
     for part in trimmed.split('/') {
@@ -280,6 +284,8 @@ fn active_task_for_folder(conn: &rusqlite::Connection, rel: &str) -> Option<i64>
     .ok()
 }
 
+/// 递归列出成片库里“直接包含图片”的文件夹；根目录（"."）不算文件夹。
+/// 根目录残留文件按约定忽略：不删除、不展示、不参与组装。
 fn library_folders_fs(root: &Path) -> Vec<(String, PathBuf, i64)> {
     let base = root.join("output").join(LIBRARY_DIR);
     let mut out = Vec::new();
@@ -298,7 +304,7 @@ fn library_folders_fs(root: &Path) -> Vec<(String, PathBuf, i64)> {
                 _ => {}
             }
         }
-        if images > 0 {
+        if images > 0 && dir != base {
             let rel = relative_under(base, dir);
             out.push((rel, dir.to_path_buf(), images));
         }
@@ -319,8 +325,12 @@ pub async fn project_work_folders(project_id: i64) -> Result<Vec<WorkFolder>, St
     let profiles = load_profiles(&root);
     let mut map: BTreeMap<String, WorkFolder> = BTreeMap::new();
 
+    // 只支持 references 子目录：根目录（"."）与非法相对路径直接跳过
     for folder in &stats.folders {
-        let rel = normalize_rel(&folder.relative_path).unwrap_or_else(|_| folder.relative_path.clone());
+        let rel = match normalize_rel(&folder.relative_path) {
+            Ok(rel) => rel,
+            Err(_) => continue,
+        };
         map.insert(
             rel.clone(),
             WorkFolder {
@@ -1481,6 +1491,20 @@ mod tests {
         assert_eq!(timestamp_prefix("20261212_153000_123_1"), Some("20261212_153000_123".to_string()));
         assert_eq!(timestamp_prefix("兔耳帽-2026-12-12"), None);
         assert_eq!(timestamp_prefix("20261212_153000"), None);
+    }
+
+    #[test]
+    fn library_folders_ignore_root_level_files() {
+        // 成片库根目录的残留文件不算工作文件夹：只忽略，不删除、不展示
+        let root = temp_root("lib-root");
+        let lib = root.join("output").join(LIBRARY_DIR);
+        touch(&lib.join("orphan.png"));
+        touch(&lib.join("1-主图").join("a.png"));
+        let items = library_folders_fs(&root);
+        let rels: Vec<&str> = items.iter().map(|(r, _, _)| r.as_str()).collect();
+        assert_eq!(rels, vec!["1-主图"]);
+        assert!(lib.join("orphan.png").is_file(), "根目录文件保持原样");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

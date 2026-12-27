@@ -18,6 +18,8 @@ export interface ReferenceFolder {
 export interface ProjectReferenceStats {
   references_root: string
   total_images: number
+  /** references 根目录的图片数（不参与生成/组装，仅用于提示） */
+  root_images: number
   folder_count: number
   folders: ReferenceFolder[]
 }
@@ -372,6 +374,19 @@ export async function projectRefOpen(id: number, path: string): Promise<void> {
   return invoke('project_ref_open', { id, path })
 }
 
+export interface XhsImportResult {
+  added: number
+  skipped_existing: number
+  folders: string[]
+  created_folders: string[]
+  skipped: string[]
+}
+
+/** 导入小红书笔记图：把下载目录里的图片按文件名页号复制到 references/1-封面、2-02…；同名一律跳过，源目录不动 */
+export async function projectRefImportXhs(id: number, sourceDir: string): Promise<XhsImportResult> {
+  return invoke('project_ref_import_xhs', { id, source_dir: sourceDir })
+}
+
 export async function accountList(): Promise<Account[]> {
   return invoke('account_list')
 }
@@ -451,7 +466,7 @@ export async function taskFolderDeleteImage(
   return invoke('task_folder_delete_image', { project_id: projectId, folder, round, file })
 }
 
-export async function taskCreate(project_id: number, account_id: number | null, rounds = 1, folder: string | null = null): Promise<Task> {
+export async function taskCreate(project_id: number, account_id: number | null, rounds: number, folder: string): Promise<Task> {
   return invoke('task_create', { project_id, account_id, rounds, folder })
 }
 

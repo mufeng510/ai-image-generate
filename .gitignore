@@ -23,3 +23,5 @@ updater.key
 runtime/
 # Local scratch cargo target dir used to build/test while dev instance holds target\debug (do not commit)
 target3/
+
+.temp/

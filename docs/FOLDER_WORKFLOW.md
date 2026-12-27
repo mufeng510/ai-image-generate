@@ -33,6 +33,8 @@
 
 **`references/` 永远只读。** 所有产物都在 `output/` 下。
 
+**只支持 `references/` 子目录。** 直接放在 `references/` 根目录的图片不参与生成与组装：参考图页会保留展示并标黄提示；`project_reference_stats` 用 `root_images` 单独计数（`total_images` 仍含根目录）。`output/待筛选`、`output/成片库` 根目录下的残留文件一律忽略（不删除、不展示）。创建任务必须指定参考文件夹（`task_create(folder=…)`），旧「不绑定文件夹」的流程已停用。
+
 ## 3. folder_profiles.json
 
 ```json
@@ -100,7 +102,7 @@
 |---|---|
 | `project_work_folders` | 每个参考文件夹的配置、待筛选/成片数量、运行中任务 |
 | `folder_profile_set` | 保存文件夹配置 |
-| `task_create(folder=…)` | 按文件夹创建生成任务（不传 folder 即旧流程） |
+| `task_create(folder=…)` | 按文件夹创建生成任务（folder 必填，旧流程已停用） |
 | `staging_images` / `staging_delete_image` / `staging_complete` | 待筛选 |
 | `library_folders` / `library_images` / `library_delete_image` | 成片库 |
 | `live_photo_assemble` | 组装批次（移动文件 + 清单入库） |

@@ -7,6 +7,7 @@
 
 import { useEffect, useState } from 'react'
 import { convertFileSrc } from '@tauri-apps/api/core'
+import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import {
   projectPromptGet,
   projectPromptSet,
@@ -19,6 +20,7 @@ import {
   projectReferenceStats,
   projectRefList,
   projectRefOpen,
+  projectRefImportXhs,
   projectOpenFolder,
   projectOpenReferencesFolder,
   GEN_MODEL_OPTIONS,
@@ -92,6 +94,7 @@ export default function ProjectWorkspace({ projectId, projectName, onBack }: Pro
   const [referenceCount, setReferenceCount] = useState('')
   const [stats, setStats] = useState<ProjectReferenceStats | null>(null)
   const [refs, setRefs] = useState<ReferenceItem[]>([])
+  const [importingXhs, setImportingXhs] = useState(false)
 
   useEffect(() => {
     if (tab === 'settings') {
@@ -131,6 +134,39 @@ export default function ProjectWorkspace({ projectId, projectName, onBack }: Pro
     }
   }
 
+  /** 导入小红书笔记图：按文件名页号自动归入 1-封面、2-02… 文件夹 */
+  async function handleImportXhs() {
+    const picked = await openDialog({ directory: true, multiple: false, title: t('workspace.importXhsPickTitle') })
+    if (!picked || Array.isArray(picked)) return
+    setImportingXhs(true)
+    try {
+      const result = await projectRefImportXhs(projectId, picked as string)
+      projectReferenceStats(projectId).then(setStats).catch(() => {})
+      projectRefList(projectId).then(setRefs).catch(() => {})
+      const lines: string[] = []
+      if (result.added > 0) {
+        lines.push(t('workspace.importXhsDone', {
+          added: result.added,
+          folders: result.folders.length,
+          created: result.created_folders.length,
+        }))
+      } else {
+        lines.push(t('workspace.importXhsNothing'))
+      }
+      if (result.skipped_existing > 0) {
+        lines.push(t('workspace.importXhsSkippedExisting', { n: result.skipped_existing }))
+      }
+      if (result.skipped.length > 0) {
+        lines.push(t('workspace.importXhsSkippedUnknown', { n: result.skipped.length, list: result.skipped.join('\n') }))
+      }
+      notify(lines.join('\n'))
+    } catch (e) {
+      notify(t('workspace.importXhsFailed') + e)
+    } finally {
+      setImportingXhs(false)
+    }
+  }
+
   const refGroups = groupRefsByFolder(refs)
 
   return (
@@ -166,16 +202,33 @@ export default function ProjectWorkspace({ projectId, projectName, onBack }: Pro
             <div style={{ fontSize: '13px', color: '#6b7280' }}>
               {stats ? t('projects.chartBars', { n: stats.total_images, folders: stats.folder_count }) : '…'}
             </div>
-            <button onClick={() => projectOpenReferencesFolder(projectId).catch((e) => notify(e))} style={btnStyle} title={t('workspace.openRefsFolderTitle')}>{t('btn.openFolder')}</button>
+            <div style={{ display: 'flex', gap: '6px' }}>
+              <button onClick={handleImportXhs} disabled={importingXhs} style={btnStyle} title={t('workspace.importXhsTitle')}>
+                {importingXhs ? t('workspace.importingXhs') : t('workspace.importXhs')}
+              </button>
+              <button onClick={() => projectOpenReferencesFolder(projectId).catch((e) => notify(e))} style={btnStyle} title={t('workspace.openRefsFolderTitle')}>{t('btn.openFolder')}</button>
+            </div>
           </div>
-          {refGroups.map((group) => (
+          {refGroups.map((group) => {
+            const isRoot = group.folder === '.'
+            return (
             <div key={group.folder}>
-              <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', marginBottom: '10px', paddingBottom: '6px', borderBottom: '1px solid #f0f0f0' }}>
-                <span style={{ fontSize: '14px', fontWeight: 600, color: '#374151' }}>
-                  {group.folder === '.' ? t('projects.folderRoot') : group.folder}
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', marginBottom: '10px', paddingBottom: '6px', borderBottom: '1px solid #f0f0f0', flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '14px', fontWeight: 600, color: isRoot ? '#92400e' : '#374151' }}>
+                  {isRoot ? t('projects.folderRoot') : group.folder}
                 </span>
                 <span style={{ fontSize: '12px', color: '#9ca3af' }}>{group.items.length}</span>
+                {isRoot && (
+                  <span title={t('projects.rootIgnoredHint')} style={{ fontSize: '12px', background: '#fef3c7', color: '#92400e', border: '1px solid #fcd34d', borderRadius: '999px', padding: '2px 10px' }}>
+                    {t('projects.rootIgnored')}
+                  </span>
+                )}
               </div>
+              {isRoot && (
+                <div style={{ fontSize: '12px', color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '6px', padding: '8px 10px', marginBottom: '10px' }}>
+                  {t('projects.rootIgnoredHint')}
+                </div>
+              )}
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', gap: '12px', alignItems: 'start' }}>
                 {group.items.map((item) => (
                   <div key={item.path} style={{ border: '1px solid #e5e5e5', borderRadius: '8px', overflow: 'hidden' }}>
@@ -190,7 +243,8 @@ export default function ProjectWorkspace({ projectId, projectName, onBack }: Pro
                 ))}
               </div>
             </div>
-          ))}
+            )
+          })}
           {refGroups.length === 0 && <div style={{ padding: '32px', textAlign: 'center', color: '#9ca3af' }}>{t('roundDetail.noImages')}</div>}
         </div>
       )}
