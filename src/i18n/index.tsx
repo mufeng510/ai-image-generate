@@ -14,7 +14,7 @@ const I18nContext = createContext<I18nContextType | null>(null)
 
 const translations: Record<Lang, Record<string, string>> = {
   'zh-CN': {
-    'app.title': '豆包批量生图',
+    'app.title': '作图鸡',
     'nav.dashboard': '仪表盘',
     'nav.projects': '项目管理',
     'nav.accounts': '账号管理',
@@ -58,7 +58,7 @@ const translations: Record<Lang, Record<string, string>> = {
     'lang.zh': '中文',
     'lang.en': 'English',
 
-    'dashboard.welcome': '欢迎使用豆包批量生图桌面软件。请从左侧导航选择功能模块。',
+    'dashboard.welcome': '欢迎使用作图鸡桌面软件。请从左侧导航选择功能模块。',
     'dashboard.projects': '项目管理',
     'dashboard.accounts': '账号管理',
     'dashboard.tasks': '任务队列',
@@ -504,7 +504,7 @@ const translations: Record<Lang, Record<string, string>> = {
 
   },
   'en-US': {
-    'app.title': 'Doubao Batch Image Generate',
+    'app.title': 'Zuotuji',
     'nav.dashboard': 'Dashboard',
     'nav.projects': 'Projects',
     'nav.accounts': 'Accounts',
@@ -548,7 +548,7 @@ const translations: Record<Lang, Record<string, string>> = {
     'lang.zh': '中文',
     'lang.en': 'English',
 
-    'dashboard.welcome': 'Welcome to Doubao Batch Image. Pick a module from the left sidebar.',
+    'dashboard.welcome': 'Welcome to Zuotuji. Pick a module from the left sidebar.',
     'dashboard.projects': 'Projects',
     'dashboard.accounts': 'Accounts',
     'dashboard.tasks': 'Tasks',

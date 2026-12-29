@@ -30,8 +30,8 @@ tokio = { version = "1", features = ["test-util"] }
 opt-level = 3
 
 [package.metadata.tauri-winres]
-productName = "豆包批量生图"
-fileDescription = "豆包批量生图"
-originalFilename = "doubao-batch-image-generate.exe"
-internalName = "doubao-batch-image-generate"
+productName = "作图鸡"
+fileDescription = "作图鸡"
+originalFilename = "zuotuji.exe"
+internalName = "zuotuji"
 legalCopyright = "© 2026"

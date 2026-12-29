@@ -8,6 +8,7 @@
 
 ### 变更
 
+- **应用名改为「作图鸡」**：`productName` 设为「作图鸡」，主程序文件名改为 `zuotuji.exe`（`mainBinaryName`），窗口标题、界面标题与欢迎语、安装包名、开始菜单/桌面快捷方式名称同步更新；安装目录变为 `%LOCALAPPDATA%\作图鸡`。应用标识符（`com.doubao.batchimage`）与数据目录（`%LOCALAPPDATA%\DoubaoBatchImage`）不变，账号、项目、任务数据不受影响。旧版「doubao-batch-image-generate」需卸载后改用新版安装包。
 - **去掉参考图根目录支持，只支持 `references/` 子目录**：成片流程、组装、孤立文件夹迁移均不再把 `references/` 根目录（"."）当作工作单元；参考图页保留展示根目录图片并标黄提示「不参与生成」。`project_reference_stats` 新增 `root_images` 字段单独计数（`total_images` 仍包含根目录）。
 - 创建任务必须指定参考文件夹：`task_create` 不传 folder 直接报错，旧「不绑定文件夹」的流程（往 `output/` 根写产物、递归扫全 references）停用，随之删除 `write_task_meta` 与旧任务命名等死代码。
 - 添加参考图时子目录必填：`project_ref_add` 拒绝空子目录，前端提示同步更新。

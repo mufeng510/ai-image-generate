@@ -1,5 +1,7 @@
 {
   "$schema": "https://tauri.app/schema/config.json",
+  "productName": "作图鸡",
+  "mainBinaryName": "zuotuji",
   "identifier": "com.doubao.batchimage",
   "build": {
     "frontendDist": "../src-tauri/gen/dist",
@@ -10,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "豆包批量生图",
+        "title": "作图鸡",
         "width": 1200,
         "height": 800,
         "resizable": true,
