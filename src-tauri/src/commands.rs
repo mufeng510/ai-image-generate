@@ -1330,33 +1330,50 @@ pub async fn project_ref_open(id: i64, path: String) -> Result<(), String> {
 
 // ===== 小红书笔记图导入 =====
 
-/// 从文件名提取小红书页号：取文件名中最后一个纯数字段（`001_<笔记id>_01_封面` / `<id>-02`）。
-/// 只接受 1..=99，防止把 IMG_1234 这类普通图片集名误认成页号。
-fn parse_xhs_page(file_name: &str) -> Option<u32> {
+/// 从文件名提取小红书页号与标签：页号取文件名中最后一个纯数字段（`001_<笔记id>_01_封面` / `<id>-02`），
+/// 只接受 1..=99，防止把 IMG_1234 这类普通图片名误认成页号。
+/// 标签取页号后面的后缀段（按空白取首词，如 `_01_封面` → `封面`）；
+/// 没有后缀时用两位页号本身（`_01` → `01`），不写死「封面」。
+fn parse_xhs_page_label(file_name: &str) -> Option<(u32, String)> {
     let stem = std::path::Path::new(file_name)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
-    for part in stem.rsplit(|c: char| c == '_' || c == '-' || c.is_whitespace()) {
-        let token = part.trim();
-        if token.is_empty() || !token.chars().all(|c| c.is_ascii_digit()) {
+    if stem.is_empty() {
+        return None;
+    }
+    let segments: Vec<&str> = stem
+        .split(|c: char| c == '_' || c == '-')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut page = 0u32;
+    let mut page_idx = None;
+    for (i, seg) in segments.iter().enumerate().rev() {
+        if seg.is_empty() || !seg.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
-        match token.parse::<u32>() {
-            Ok(n) if (1..=99).contains(&n) => return Some(n),
+        match seg.parse::<u32>() {
+            Ok(n) if (1..=99).contains(&n) => {
+                page = n;
+                page_idx = Some(i);
+                break;
+            }
             _ => {}
         }
     }
-    None
+    let idx = page_idx?;
+    let label = segments
+        .get(idx + 1)
+        .map(|s| s.split_whitespace().next().unwrap_or("").to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{:02}", page));
+    Some((page, label))
 }
 
-/// 页号 → 目标文件夹名：第 1 页为 `1-封面`，其余为 `N-NN`（如 `2-02`、`10-10`）。
-fn xhs_page_folder(page: u32) -> String {
-    if page == 1 {
-        "1-封面".to_string()
-    } else {
-        format!("{}-{:02}", page, page)
-    }
+/// (页号, 标签) → 目标文件夹名，如 (1, "封面") → `1-封面`、(1, "01") → `1-01`。
+fn xhs_page_folder(page: u32, label: &str) -> String {
+    format!("{}-{}", page, label)
 }
 
 #[derive(serde::Serialize)]
@@ -1406,10 +1423,10 @@ fn import_xhs_images(
     let mut added = 0i64;
     let mut skipped_existing = 0i64;
     let mut skipped: Vec<String> = Vec::new();
-    // page → 文件夹名；BTreeMap 保证导出时按页号升序
-    let mut folders = std::collections::BTreeMap::<u32, String>::new();
-    let mut created_folders = std::collections::BTreeMap::<u32, String>::new();
-    let mut prepared = std::collections::HashMap::<u32, std::path::PathBuf>::new();
+    // 文件夹名去重收集，导出前按数字前缀排序（同一页号可能对应不同标签，如 1-封面 / 1-01）
+    let mut folders: Vec<String> = Vec::new();
+    let mut created_folders: Vec<String> = Vec::new();
+    let mut prepared = std::collections::HashMap::<String, std::path::PathBuf>::new();
 
     for src in files {
         let name = src
@@ -1419,16 +1436,18 @@ fn import_xhs_images(
         if !is_supported_image(&src) {
             continue; // 非图片（txt/json 等）直接忽略，不占跳过明细
         }
-        let page = match parse_xhs_page(&name) {
-            Some(p) => p,
+        let (page, label) = match parse_xhs_page_label(&name) {
+            Some(v) => v,
             None => {
                 skipped.push(format!("{}：无法识别页号", name));
                 continue;
             }
         };
-        let folder = xhs_page_folder(page);
-        folders.insert(page, folder.clone());
-        let target_dir = match prepared.get(&page) {
+        let folder = xhs_page_folder(page, &label);
+        if !folders.contains(&folder) {
+            folders.push(folder.clone());
+        }
+        let target_dir = match prepared.get(&folder) {
             Some(d) => d.clone(),
             None => {
                 let target =
@@ -1436,13 +1455,13 @@ fn import_xhs_images(
                 let existed = target.is_dir();
                 std::fs::create_dir_all(&target)
                     .map_err(|e| format!("创建子目录失败：{}", e))?;
-                if !existed {
-                    created_folders.insert(page, folder.clone());
+                if !existed && !created_folders.contains(&folder) {
+                    created_folders.push(folder.clone());
                 }
                 // 创建后再校验一次，落定最终路径（依然限定在 references 内）
                 let target =
                     ensure_destination_within(base, std::path::Path::new(&folder))?;
-                prepared.insert(page, target.clone());
+                prepared.insert(folder.clone(), target.clone());
                 target
             }
         };
@@ -1458,16 +1477,19 @@ fn import_xhs_images(
         }
     }
 
+    // 数字前缀按数值升序（与参考图页、成片流程的文件夹排序一致）
+    folders.sort_by_key(|f| crate::workspace::folder_sort_key(f));
+    created_folders.sort_by_key(|f| crate::workspace::folder_sort_key(f));
     Ok(XhsImportResult {
         added,
         skipped_existing,
-        folders: folders.into_values().collect(),
-        created_folders: created_folders.into_values().collect(),
+        folders,
+        created_folders,
         skipped,
     })
 }
 
-/// 导入小红书笔记图：把下载目录里的图片按文件名页号复制到 references/1-封面、2-02…。
+/// 导入小红书笔记图：把下载目录里的图片按文件名页号复制到 references/页号-标签（如 1-封面、1-01、2-02…）。
 /// 源目录保持不动；目标已有同名文件一律跳过。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn project_ref_import_xhs(
@@ -1776,28 +1798,42 @@ mod project_tests {
     }
 
     #[test]
-    fn parse_xhs_page_takes_last_numeric_segment() {
+    fn parse_xhs_page_label_takes_page_and_suffix() {
+        // 旧命名：页号带后缀标签
         assert_eq!(
-            parse_xhs_page("001_6b30ce9b000000000a03d251_01_封面.jpg"),
-            Some(1)
+            parse_xhs_page_label("001_6b30ce9b000000000a03d251_01_封面.jpg"),
+            Some((1, "封面".to_string()))
+        );
+        // 新命名：纯页号，无后缀 → 标签用两位页号本身
+        assert_eq!(
+            parse_xhs_page_label("001_6b3309c9000000002a00485c_01.jpg"),
+            Some((1, "01".to_string()))
         );
         assert_eq!(
-            parse_xhs_page("001_6b30ce9b000000000a03d251_02.jpg"),
-            Some(2)
+            parse_xhs_page_label("001_6b30ce9b000000000a03d251_02.jpg"),
+            Some((2, "02".to_string()))
         );
-        assert_eq!(parse_xhs_page("6b30ce9b000000000a03d251-03.jpg"), Some(3));
-        assert_eq!(parse_xhs_page("001_a_05_封面 (2).jpg"), Some(5));
-        assert_eq!(parse_xhs_page("IMG_1234.jpg"), None);
-        assert_eq!(parse_xhs_page("封面.jpg"), None);
-        assert_eq!(parse_xhs_page("note.txt"), None);
+        assert_eq!(
+            parse_xhs_page_label("6b30ce9b000000000a03d251-03.jpg"),
+            Some((3, "03".to_string()))
+        );
+        // 重名副本 " (2)" 只取首词作标签
+        assert_eq!(
+            parse_xhs_page_label("001_a_05_封面 (2).jpg"),
+            Some((5, "封面".to_string()))
+        );
+        assert_eq!(parse_xhs_page_label("IMG_1234.jpg"), None);
+        assert_eq!(parse_xhs_page_label("封面.jpg"), None);
+        assert_eq!(parse_xhs_page_label("note.txt"), None);
     }
 
     #[test]
-    fn xhs_page_folder_matches_reference_layout() {
-        assert_eq!(xhs_page_folder(1), "1-封面");
-        assert_eq!(xhs_page_folder(2), "2-02");
-        assert_eq!(xhs_page_folder(9), "9-09");
-        assert_eq!(xhs_page_folder(10), "10-10");
+    fn xhs_page_folder_uses_label_not_hardcoded_cover() {
+        assert_eq!(xhs_page_folder(1, "封面"), "1-封面");
+        assert_eq!(xhs_page_folder(1, "01"), "1-01");
+        assert_eq!(xhs_page_folder(2, "02"), "2-02");
+        assert_eq!(xhs_page_folder(9, "09"), "9-09");
+        assert_eq!(xhs_page_folder(10, "10"), "10-10");
     }
 
     #[test]
@@ -1820,17 +1856,14 @@ mod project_tests {
         )
         .unwrap();
 
+        // 旧命名（带 _封面 后缀）→ 1-封面；新命名（纯页号）→ 1-01
         std::fs::write(
             src.join("001_6b30ce9b000000000a03d251_01_封面.jpg"),
             b"same-name"
         )
         .unwrap(); // 同名跳过，不覆盖
         std::fs::write(src.join("001_6b30ce9b000000000a03d251_02.jpg"), b"a").unwrap();
-        std::fs::write(
-            src.join("002_6b30a290000000001300798d_01_封面.jpg"),
-            b"b"
-        )
-        .unwrap();
+        std::fs::write(src.join("002_6b30a290000000001300798d_01.jpg"), b"b").unwrap();
         std::fs::write(src.join("002_6b30a290000000001300798d_02.jpg"), b"c").unwrap();
         std::fs::write(src.join("随拍图片.jpg"), b"x").unwrap(); // 无法识别页号
         std::fs::write(src.join("说明.txt"), b"note").unwrap(); // 非图片，忽略
@@ -1846,8 +1879,18 @@ mod project_tests {
 
         assert_eq!(result.added, 4);
         assert_eq!(result.skipped_existing, 1);
-        assert_eq!(result.folders, vec!["1-封面".to_string(), "2-02".to_string()]);
-        assert_eq!(result.created_folders, vec!["2-02".to_string()]);
+        assert_eq!(
+            result.folders,
+            vec![
+                "1-01".to_string(),
+                "1-封面".to_string(),
+                "2-02".to_string()
+            ]
+        );
+        assert_eq!(
+            result.created_folders,
+            vec!["1-01".to_string(), "2-02".to_string()]
+        );
         assert_eq!(
             result.skipped,
             vec!["随拍图片.jpg：无法识别页号".to_string()]
@@ -1870,6 +1913,12 @@ mod project_tests {
             .join("1-封面")
             .join("003_6b30811d000000001b02860b_01_封面.jpg")
             .is_file());
+        assert!(refs
+            .join("1-01")
+            .join("002_6b30a290000000001300798d_01.jpg")
+            .is_file(),
+            "纯页号命名应进 1-01，而不是写死的 1-封面"
+        );
         assert!(!refs.join("3-03").exists(), "没有第 3 页图片就不应建 3-03");
 
         let _ = std::fs::remove_dir_all(&project);
