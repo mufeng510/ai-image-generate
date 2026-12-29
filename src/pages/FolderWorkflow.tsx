@@ -75,6 +75,9 @@ const BATCH_STATUS_COLORS: Record<string, string> = {
   failed: '#dc2626',
 }
 
+// 单个文件夹生成的默认轮数（打开配置面板时的初始值）
+const DEFAULT_ROUNDS = 2
+
 // 组装勾选与「每组抽取张数」按项目保存在本机：离开页面/重启后保持不变，只有用户手动调整才会改变
 const SELECTED_STORAGE_PREFIX = 'folderWorkflow.selected.'
 const COUNTS_STORAGE_PREFIX = 'folderWorkflow.counts.'
@@ -134,7 +137,7 @@ export default function FolderWorkflow({ projectId }: { projectId: number }) {
   // 生成配置编辑
   const [expanded, setExpanded] = useState<string | null>(null)
   const [draft, setDraft] = useState<FolderProfile>({})
-  const [rounds, setRounds] = useState('1')
+  const [rounds, setRounds] = useState(String(DEFAULT_ROUNDS))
   const [accountId, setAccountId] = useState('')
 
   // 图片查看器
@@ -336,7 +339,7 @@ export default function FolderWorkflow({ projectId }: { projectId: number }) {
     }
     setExpanded(folder.relative_path)
     setDraft(folder.profile ?? {})
-    setRounds('1')
+    setRounds(String(DEFAULT_ROUNDS))
     setAccountId('')
   }
 
@@ -360,7 +363,7 @@ export default function FolderWorkflow({ projectId }: { projectId: number }) {
       await taskCreate(
         projectId,
         accountId ? Number(accountId) : null,
-        Math.max(1, Math.min(999, Number(rounds) || 1)),
+        Math.max(1, Math.min(999, Number(rounds) || DEFAULT_ROUNDS)),
         folder.relative_path,
       )
       setMessage(t('flow.generateStarted'))
@@ -371,6 +374,45 @@ export default function FolderWorkflow({ projectId }: { projectId: number }) {
     } finally {
       setBusy(null)
     }
+  }
+
+  /**
+   * 批量生成：为每个可生成的参考文件夹各创建一个生成任务，等价于逐个点「开始生成」。
+   * 参数沿用各文件夹已保存的配置（提示词/模型/比例/风格/参考图数量/预期张数），
+   * 轮数用默认轮数、账号自动选择；任务按创建顺序排队、串行执行。
+   * 跳过正在生成的文件夹与没有参考图的文件夹。
+   */
+  const generateAll = async () => {
+    const targets = referenceFolders.filter(
+      (f) => f.reference_count > 0 && f.active_task_id == null,
+    )
+    const runningCount = referenceFolders.filter((f) => f.active_task_id != null).length
+    const emptyCount = referenceFolders.filter((f) => f.reference_count === 0).length
+    if (targets.length === 0) {
+      setMessage(t('flow.batchGenerateNone'))
+      return
+    }
+    if (!(await askConfirm(t('flow.batchGenerateConfirm', { n: targets.length, rounds: DEFAULT_ROUNDS })))) return
+    setBusy('gen-all')
+    const failures: string[] = []
+    let created = 0
+    for (const folder of targets) {
+      try {
+        await taskCreate(projectId, null, DEFAULT_ROUNDS, folder.relative_path)
+        created += 1
+      } catch (e) {
+        failures.push(`${folder.relative_path}（${String(e)}）`)
+      }
+    }
+    const notes = [
+      t('flow.batchGenerateDone', { n: created }),
+      runningCount > 0 ? t('flow.batchSkipRunning', { n: runningCount }) : '',
+      emptyCount > 0 ? t('flow.batchSkipNoRefs', { n: emptyCount }) : '',
+      failures.length > 0 ? t('flow.batchGenerateFailed', { folders: failures.join('、') }) : '',
+    ].filter(Boolean)
+    setMessage(notes.join(' '))
+    setBusy(null)
+    await load()
   }
 
   // ===== 组装与实况 =====
@@ -528,7 +570,17 @@ export default function FolderWorkflow({ projectId }: { projectId: number }) {
             <div style={{ fontSize: '14px', fontWeight: 600 }}>{t('flow.foldersTitle')}</div>
             <div style={hintStyle}>{t('flow.foldersHint')}</div>
           </div>
-          <button onClick={() => load()} style={btnStyle}>{t('btn.refresh')}</button>
+          <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
+            <button
+              onClick={generateAll}
+              disabled={busy === 'gen-all'}
+              title={t('flow.batchGenerateHint')}
+              style={{ ...primaryStyle, opacity: busy === 'gen-all' ? 0.6 : 1 }}
+            >
+              {busy === 'gen-all' ? t('flow.batchGenerateRunning') : t('flow.batchGenerateAll')}
+            </button>
+            <button onClick={() => load()} style={btnStyle}>{t('btn.refresh')}</button>
+          </div>
         </div>
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse' }}>
