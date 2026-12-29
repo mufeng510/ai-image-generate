@@ -1332,8 +1332,8 @@ pub async fn project_ref_open(id: i64, path: String) -> Result<(), String> {
 
 /// 从文件名提取小红书页号与标签：页号取文件名中最后一个纯数字段（`001_<笔记id>_01_封面` / `<id>-02`），
 /// 只接受 1..=99，防止把 IMG_1234 这类普通图片名误认成页号。
-/// 标签取页号后面的后缀段（按空白取首词，如 `_01_封面` → `封面`）；
-/// 没有后缀时用两位页号本身（`_01` → `01`），不写死「封面」。
+/// 标签取从页号段起的原文（各段按空白取首词、用 `_` 连接）：
+/// `001_<id>_01_封面` → `01_封面`，`001_<id>_01` → `01`；页号不在标签里写死。
 fn parse_xhs_page_label(file_name: &str) -> Option<(u32, String)> {
     let stem = std::path::Path::new(file_name)
         .file_stem()
@@ -1363,15 +1363,19 @@ fn parse_xhs_page_label(file_name: &str) -> Option<(u32, String)> {
         }
     }
     let idx = page_idx?;
-    let label = segments
-        .get(idx + 1)
+    // 从页号段起取原文（含页号本身），重名副本如 "封面 (2)" 只取首词
+    let label_parts: Vec<String> = segments[idx..]
+        .iter()
         .map(|s| s.split_whitespace().next().unwrap_or("").to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("{:02}", page));
-    Some((page, label))
+        .collect();
+    if label_parts.is_empty() {
+        return None;
+    }
+    Some((page, label_parts.join("_")))
 }
 
-/// (页号, 标签) → 目标文件夹名，如 (1, "封面") → `1-封面`、(1, "01") → `1-01`。
+/// (页号, 标签) → 目标文件夹名，如 (1, "01_封面") → `1-01_封面`、(1, "01") → `1-01`。
 fn xhs_page_folder(page: u32, label: &str) -> String {
     format!("{}-{}", page, label)
 }
@@ -1799,12 +1803,12 @@ mod project_tests {
 
     #[test]
     fn parse_xhs_page_label_takes_page_and_suffix() {
-        // 旧命名：页号带后缀标签
+        // 旧命名：页号带后缀标签 → 标签含页号原文
         assert_eq!(
             parse_xhs_page_label("001_6b30ce9b000000000a03d251_01_封面.jpg"),
-            Some((1, "封面".to_string()))
+            Some((1, "01_封面".to_string()))
         );
-        // 新命名：纯页号，无后缀 → 标签用两位页号本身
+        // 新命名：纯页号，无后缀 → 标签就是页号原文
         assert_eq!(
             parse_xhs_page_label("001_6b3309c9000000002a00485c_01.jpg"),
             Some((1, "01".to_string()))
@@ -1817,10 +1821,10 @@ mod project_tests {
             parse_xhs_page_label("6b30ce9b000000000a03d251-03.jpg"),
             Some((3, "03".to_string()))
         );
-        // 重名副本 " (2)" 只取首词作标签
+        // 重名副本 " (2)" 只取首词，页号原文保留
         assert_eq!(
             parse_xhs_page_label("001_a_05_封面 (2).jpg"),
-            Some((5, "封面".to_string()))
+            Some((5, "05_封面".to_string()))
         );
         assert_eq!(parse_xhs_page_label("IMG_1234.jpg"), None);
         assert_eq!(parse_xhs_page_label("封面.jpg"), None);
@@ -1829,7 +1833,7 @@ mod project_tests {
 
     #[test]
     fn xhs_page_folder_uses_label_not_hardcoded_cover() {
-        assert_eq!(xhs_page_folder(1, "封面"), "1-封面");
+        assert_eq!(xhs_page_folder(1, "01_封面"), "1-01_封面");
         assert_eq!(xhs_page_folder(1, "01"), "1-01");
         assert_eq!(xhs_page_folder(2, "02"), "2-02");
         assert_eq!(xhs_page_folder(9, "09"), "9-09");
@@ -1847,16 +1851,16 @@ mod project_tests {
         ));
         std::fs::create_dir_all(&src).unwrap();
 
-        // 目标已有同名文件：1-封面 里放好 001 笔记的封面（内容 "old"）
-        std::fs::create_dir_all(refs.join("1-封面")).unwrap();
+        // 目标已有同名文件：1-01_封面 里放好 001 笔记的封面（内容 "old"）
+        std::fs::create_dir_all(refs.join("1-01_封面")).unwrap();
         std::fs::write(
-            refs.join("1-封面")
+            refs.join("1-01_封面")
                 .join("001_6b30ce9b000000000a03d251_01_封面.jpg"),
             b"old"
         )
         .unwrap();
 
-        // 旧命名（带 _封面 后缀）→ 1-封面；新命名（纯页号）→ 1-01
+        // 旧命名（带 _封面 后缀）→ 1-01_封面；新命名（纯页号）→ 1-01
         std::fs::write(
             src.join("001_6b30ce9b000000000a03d251_01_封面.jpg"),
             b"same-name"
@@ -1883,7 +1887,7 @@ mod project_tests {
             result.folders,
             vec![
                 "1-01".to_string(),
-                "1-封面".to_string(),
+                "1-01_封面".to_string(),
                 "2-02".to_string()
             ]
         );
@@ -1899,7 +1903,7 @@ mod project_tests {
         // 同名跳过不覆盖：旧内容仍在
         assert_eq!(
             std::fs::read(
-                refs.join("1-封面")
+                refs.join("1-01_封面")
                     .join("001_6b30ce9b000000000a03d251_01_封面.jpg")
             )
             .unwrap(),
@@ -1910,14 +1914,14 @@ mod project_tests {
             .join("001_6b30ce9b000000000a03d251_02.jpg")
             .is_file());
         assert!(refs
-            .join("1-封面")
+            .join("1-01_封面")
             .join("003_6b30811d000000001b02860b_01_封面.jpg")
             .is_file());
         assert!(refs
             .join("1-01")
             .join("002_6b30a290000000001300798d_01.jpg")
             .is_file(),
-            "纯页号命名应进 1-01，而不是写死的 1-封面"
+            "纯页号命名应进 1-01，而不是带后缀的 1-01_封面"
         );
         assert!(!refs.join("3-03").exists(), "没有第 3 页图片就不应建 3-03");
 
