@@ -151,6 +151,16 @@ export default function NotificationCenter({ onOpenTask }: Props) {
           })
         }
       }),
+      listen('captcha-required', (e) => {
+        const payload = p(e)
+        emitNotification({
+          kind: 'captcha_required',
+          title: t('notify.captchaRequired'),
+          message: t('notify.captchaRequiredMessage', { id: payload.task_id }),
+          level: 'warn',
+          task_id: payload.task_id,
+        })
+      }),
       listen('retry-exhausted', (e) => {
         const payload = p(e)
         emitNotification({

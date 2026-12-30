@@ -23,6 +23,19 @@ function isCaptchaText(text) {
 }
 
 /**
+ * 真实豆包风控验证码页的 DOM 特征（跨域 iframe，正文 innerText 读不到任何文案）：
+ *   风控时页面会出现 <div id="captcha_container" style="display:block"> 并内嵌
+ *   <iframe src="https://rmc.bytedance.com/verifycenter/captcha/v2?...&verify_scene=doubao_message_web">；
+ *   正常页面的 #captcha_container 存在但 display:none。
+ */
+const CAPTCHA_FRAME_SRC = /verifycenter\/captcha|rmc\.bytedance\.com\/verifycenter|verify\.zijieapi\.com/i;
+
+/** iframe src 是否指向字节验证中心（风控验证码弹层） */
+function isCaptchaFrameSrc(src) {
+    return CAPTCHA_FRAME_SRC.test(src || '');
+}
+
+/**
  * 今日免费生图额度已用完的提示特征。
  * 豆包原文：「今日图片生成免费额度已用完。开通订阅畅享更多额度。」
  * 设计约束：宁可漏报（退化为等待超时），不可误报（误把正常生成判成额度用完）。
@@ -41,4 +54,4 @@ function isQuotaExhaustedText(text) {
     return QUOTA_EXHAUSTED_HINTS.test(t);
 }
 
-module.exports = { CAPTCHA_MARKERS, isCaptchaText, QUOTA_EXHAUSTED_MARKERS, isQuotaExhaustedText };
+module.exports = { CAPTCHA_MARKERS, isCaptchaText, CAPTCHA_FRAME_SRC, isCaptchaFrameSrc, QUOTA_EXHAUSTED_MARKERS, isQuotaExhaustedText };

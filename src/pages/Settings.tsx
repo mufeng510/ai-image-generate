@@ -26,8 +26,8 @@ export default function SettingsPage() {
   const [playwrightTrace, setPlaywrightTrace] = useState(false)
   const [autoRunGate, setAutoRunGate] = useState(false)
   const [defaultQuota, setDefaultQuota] = useState('0')
-  const [expectedImages, setExpectedImages] = useState('5')
-  const [referenceImages, setReferenceImages] = useState('5')
+  const [expectedImages, setExpectedImages] = useState('1')
+  const [referenceImages, setReferenceImages] = useState('1')
   const [deleteConversation, setDeleteConversation] = useState(false)
   const [aipRootDir, setAipRootDir] = useState('')
   const [deleteSourceAfterLivePhoto, setDeleteSourceAfterLivePhoto] = useState(true)
@@ -56,9 +56,9 @@ export default function SettingsPage() {
     const dq = await settingsGet('default_account_daily_quota')
     if (dq != null) setDefaultQuota(dq)
     const ei = await settingsGet('expected_images_per_round')
-    setExpectedImages(ei == null ? '5' : ei)
+    setExpectedImages(ei == null ? '1' : ei)
     const ri = await settingsGet('reference_images_per_round')
-    setReferenceImages(ri == null ? '5' : ri)
+    setReferenceImages(ri == null ? '1' : ri)
     const dc = await settingsGet('delete_conversation_after_download')
     setDeleteConversation(dc === 'true')
     const aip = await settingsGet('aip_root_dir')
@@ -295,7 +295,7 @@ export default function SettingsPage() {
                   void saveSetting('reference_images_per_round', String(n), setReferenceImages)
                 }
               }}
-              placeholder="5"
+              placeholder="1"
               style={{ width: '120px', padding: '8px 12px', border: '1px solid #d1d5db', borderRadius: '6px' }}
             />
             <span style={{ fontSize: '13px', color: '#6b7280' }}>{t('settings.referenceImagesUnit')}</span>
@@ -323,7 +323,7 @@ export default function SettingsPage() {
                   void saveSetting('expected_images_per_round', String(n), setExpectedImages)
                 }
               }}
-              placeholder="5"
+              placeholder="1"
               style={{ width: '120px', padding: '8px 12px', border: '1px solid #d1d5db', borderRadius: '6px' }}
             />
             <span style={{ fontSize: '13px', color: '#6b7280' }}>{t('settings.expectedImagesUnit')}</span>

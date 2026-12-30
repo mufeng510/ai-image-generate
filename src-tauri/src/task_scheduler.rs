@@ -834,8 +834,8 @@ fn resolve_gen_params(project_id: i64) -> Option<serde_json::Value> {
     )
 }
 
-/** 默认每轮预期生成张数（豆包单次生成通常为 5 张；全局设置可覆盖） */
-const DEFAULT_EXPECTED_IMAGES_PER_ROUND: i64 = 5;
+/** 默认每轮预期生成张数（默认 1 张；全局设置可覆盖） */
+const DEFAULT_EXPECTED_IMAGES_PER_ROUND: i64 = 1;
 /** 预期生成张数合法上限（防御异常配置） */
 const MAX_EXPECTED_IMAGES_PER_ROUND: i64 = 20;
 
@@ -865,8 +865,8 @@ fn merge_expected_images(project_override: Option<i64>, global_value: Option<&st
 }
 
 /**
- * 解析本轮有效的预期生成张数：项目覆盖（projects.expected_images_per_round）> 全局默认（app_settings.expected_images_per_round）> 5。
- * 全局设置显式留空字符串表示用户关闭按数量等待；全部非法时回退默认 5。
+ * 解析本轮有效的预期生成张数：项目覆盖（projects.expected_images_per_round）> 全局默认（app_settings.expected_images_per_round）> 1。
+ * 全局设置显式留空字符串表示用户关闭按数量等待；全部非法时回退默认 1。
  */
 fn resolve_expected_images(project_id: i64) -> Option<i64> {
     let project_override: Option<i64> = get_connection().ok().and_then(|conn| {
@@ -881,7 +881,7 @@ fn resolve_expected_images(project_id: i64) -> Option<i64> {
     merge_expected_images(project_override, setting_string("expected_images_per_round").as_deref())
 }
 
-/** 每轮参考图抽取数量 = 预期张数；预期未启用（全局留空）时沿用默认 5 张 */
+/** 每轮参考图抽取数量 = 预期张数；预期未启用（全局留空）时沿用默认 1 张 */
 fn reference_pick_count(expected_images: Option<i64>) -> i64 {
     expected_images.unwrap_or(DEFAULT_EXPECTED_IMAGES_PER_ROUND)
 }
@@ -1069,7 +1069,7 @@ fn load_latest_round(tid: i64) -> Result<Option<(i64, i64, String)>, String> {
 fn classify_gen_failure(reason: &str) -> (&'static str, &'static str) {
     match reason {
         "login_required" => ("needs_manual_intervention", "登录失效，请在可见浏览器中手动登录后继续"),
-        "captcha_required" => ("needs_manual_intervention", "需要验证码/人机验证，请在可见浏览器中手动完成后继续"),
+        "captcha_required" => ("paused", "遇到豆包风控：请在豆包浏览器中完成验证码验证，然后点击「恢复」继续（本轮将新开对话重新开始）"),
         "quota_exhausted" => ("needs_manual_intervention", "豆包提示今日免费额度已用完，请切换账号或明日继续"),
         "upload_input_not_found" | "submit_button_not_found" | "textbox_not_found" | "submit_click_failed" => {
             ("needs_manual_intervention", "未找到页面关键元素或点击被遮挡，请关闭页面中的遮罩后继续")
@@ -1080,6 +1080,34 @@ fn classify_gen_failure(reason: &str) -> (&'static str, &'static str) {
         "no_reference_images" | "empty_prompt" => ("failed", "缺少参考图片或提示词"),
         _ => ("needs_manual_intervention", "生图失败，需人工确认"),
     }
+}
+
+/** 豆包风控（验证码/人机验证）暂停提示文案 */
+const CAPTCHA_PAUSE_MESSAGE: &str =
+    "遇到豆包风控：请在豆包浏览器中完成验证码验证，然后点击「恢复」继续（本轮将新开对话重新开始）";
+
+/**
+ * 豆包风控（验证码/人机验证）：把当前轮次标记失败、任务置为 paused 并记录 interrupted_status='captcha_required'，
+ * 同时发出 captcha-required 事件让通知中心提示用户输入验证码。
+ * 用户处理完验证码后点击「恢复」，恢复流程会为当前轮次新起一个对话重新开始。
+ */
+fn pause_for_captcha(app: &AppHandle, tid: i64, round_id: i64, reason_text: &str) {
+    if let Ok(conn) = get_connection() {
+        let _ = conn.execute(
+            "UPDATE task_rounds SET status = 'failed', failure_reason = ?1, completed_at = ?2 WHERE id = ?3",
+            rusqlite::params![format!("captcha_required: {}", reason_text), Utc::now().to_rfc3339(), round_id],
+        );
+        let _ = conn.execute(
+            "UPDATE tasks SET interrupted_status = 'captcha_required', updated_at = ?1 WHERE id = ?2",
+            rusqlite::params![Utc::now().to_rfc3339(), tid],
+        );
+        let _ = db_write_log(&conn, Some(tid), "warn", CAPTCHA_PAUSE_MESSAGE);
+    }
+    set_task_status(app, tid, "paused", CAPTCHA_PAUSE_MESSAGE);
+    let _ = app.emit(
+        "captcha-required",
+        serde_json::json!({ "task_id": tid, "message": CAPTCHA_PAUSE_MESSAGE }),
+    );
 }
 
 /** 执行单个任务（完整状态机）。任务结束后：终态则关闭该账号浏览器 */
@@ -1957,19 +1985,14 @@ async fn run_single_round(
     round_number: i64,
 ) -> Result<i64, RoundFailure> {
     // 每轮开始重新读取提示词，本轮内固定。
-    // 文件夹工作流优先使用该文件夹自己的提示词（folder_profiles.json），否则用项目提示词。
+    // 文件夹工作流：该文件夹配置了多条提示词时，每轮随机抽取一条；没有则用项目提示词。
     let folder_scope = load_folder_scope(tid);
     let folder_profile = folder_scope
         .as_deref()
         .map(|rel| crate::workspace::folder_profile(project_root, rel))
         .unwrap_or_default();
-    let prompt = match folder_profile
-        .prompt
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(p) => p.to_string(),
+    let prompt = match crate::workspace::pick_folder_prompt(&folder_profile) {
+        Some(p) => p,
         None => read_prompt(project_root, prompt_path),
     };
 
@@ -2216,6 +2239,11 @@ async fn run_single_round(
     if !gen_ok {
         let reason = gen_res.get("reason").and_then(|v| v.as_str()).unwrap_or("unknown");
         let msg = gen_res.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        // 豆包风控（验证码/人机验证）：暂停任务等待用户输入验证码，恢复时本轮新开对话重新开始
+        if reason == "captcha_required" {
+            pause_for_captcha(app, tid, round_id, msg);
+            return Err(RoundFailure::Failed);
+        }
         // 豆包今日免费额度用完：持久化账号状态并交给 run_rounds_loop 换号重试同一轮
         if reason == "quota_exhausted" {
             if let Ok(conn) = get_connection() {
@@ -2861,6 +2889,21 @@ pub async fn resume_task(app: AppHandle, scheduler: Arc<Scheduler>, task_id: i64
 async fn resume_task_inner(app: &AppHandle, scheduler: &Arc<Scheduler>, tid: i64) -> Result<(), String> {
     let task = load_task_by_id(tid)?;
 
+    // 豆包风控暂停后的恢复：当前轮次新起一个对话重新开始（不沿用被风控打断的页面/对话）
+    if task.interrupted_status.as_deref() == Some("captcha_required") {
+        clear_interrupted_status(tid);
+        if let Ok(conn) = get_connection() {
+            let _ = db_write_log(
+                &conn,
+                Some(tid),
+                "info",
+                "风控验证已处理，恢复执行：当前轮次新开对话重新开始",
+            );
+        }
+        execute_task(app.clone(), scheduler.clone(), task).await;
+        return Ok(());
+    }
+
     // 人工确认节点 1 恢复：沿用已抽取的参考图与提示词快照继续生成
     if task.interrupted_status.as_deref() == Some("confirm_selection") {
         return resume_selection_round(app, scheduler, tid, &task).await;
@@ -2976,6 +3019,10 @@ async fn resume_task_inner(app: &AppHandle, scheduler: &Arc<Scheduler>, tid: i64
     if !ok {
         let reason = res.get("reason").and_then(|v| v.as_str()).unwrap_or("unknown");
         let msg = res.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        if reason == "captcha_required" {
+            pause_for_captcha(app, tid, round_id, msg);
+            return Ok(());
+        }
         if reason == "quota_exhausted" {
             // 豆包今日免费额度用完：标记账号，换号后从本轮重新执行
             mark_account_quota_exhausted(account_id);
@@ -3167,6 +3214,10 @@ async fn resume_selection_round(
     if gen_res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         let reason = gen_res.get("reason").and_then(|v| v.as_str()).unwrap_or("unknown");
         let msg = gen_res.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        if reason == "captcha_required" {
+            pause_for_captcha(app, tid, round_id, msg);
+            return Ok(());
+        }
         let (status, log) = classify_gen_failure(reason);
         clear_interrupted_status(tid);
         if let Ok(conn) = get_connection() {
@@ -3379,10 +3430,10 @@ mod tests {
         // 显式留空 = 不按数量等待
         assert_eq!(merge_expected_images(None, Some("")), None);
         assert_eq!(merge_expected_images(None, Some("   ")), None);
-        // 非法回退默认 5
+        // 非法回退默认 1
         assert_eq!(merge_expected_images(None, Some("abc")), Some(DEFAULT_EXPECTED_IMAGES_PER_ROUND));
         assert_eq!(merge_expected_images(None, Some("-3")), Some(DEFAULT_EXPECTED_IMAGES_PER_ROUND));
-        // 缺省（未设置）= 默认 5
+        // 缺省（未设置）= 默认 1
         assert_eq!(merge_expected_images(None, None), Some(DEFAULT_EXPECTED_IMAGES_PER_ROUND));
         // 上限钳制
         assert_eq!(merge_expected_images(None, Some("99")), Some(MAX_EXPECTED_IMAGES_PER_ROUND));
@@ -3393,7 +3444,7 @@ mod tests {
         // 参考图每轮抽取数量与预期张数一致
         assert_eq!(reference_pick_count(Some(3)), 3);
         assert_eq!(reference_pick_count(Some(20)), 20);
-        // 预期未启用（全局留空）时沿用默认 5 张
+        // 预期未启用（全局留空）时沿用默认 1 张
         assert_eq!(reference_pick_count(None), DEFAULT_EXPECTED_IMAGES_PER_ROUND);
     }
 
@@ -3527,7 +3578,7 @@ mod tests {
         );
         assert_eq!(
             classify_gen_failure("captcha_required"),
-            ("needs_manual_intervention", "需要验证码/人机验证，请在可见浏览器中手动完成后继续")
+            ("paused", "遇到豆包风控：请在豆包浏览器中完成验证码验证，然后点击「恢复」继续（本轮将新开对话重新开始）")
         );
         // 提交后等待生成超时（wait_result Timeout 的实际取值）→ 需人工处理、不得自动重提交
         assert_eq!(classify_gen_failure("generation_timeout").0, "needs_manual_intervention");

@@ -38,7 +38,7 @@ const { scanFolders } = require('./scanner');
 const { ImagePool } = require('./pool');
 const { downloadImage } = require('./downloader');
 const { dismissPageOverlays, waitAndDismissOverlays, setLogger } = require('./overlays');
-const { isCaptchaText, isQuotaExhaustedText } = require('./detectors');
+const { isCaptchaText, isCaptchaFrameSrc, isQuotaExhaustedText } = require('./detectors');
 const { chatIdFromUrl, deleteCurrentConversation } = require('./deleter');
 const { installResponseCapture, getCapturedImages, clearCaptured } = require('./response-capture');
 
@@ -232,7 +232,7 @@ async function stopBrowser(accountId) {
 /** 扫描参考图片目录并按文件夹抽图（写回进度，供调度器持久化） */
 async function scanAndSelect(cmd) {
   const rootPath = path.resolve(cmd.root_path || '.');
-  const count = cmd.count || 5;
+  const count = cmd.count || 1;
 
   const stateDir = path.resolve(cmd.state_dir || path.join(rootPath, '.doubao'));
   ensureDir(stateDir);
@@ -462,9 +462,40 @@ async function isQuotaExhausted(page) {
 }
 
 /**
+ * 页面上是否出现可见的风控验证码浮层。
+ * 真实豆包风控的验证码文案在跨域 iframe（rmc.bytedance.com/verifycenter/captcha）里，
+ * document.body.innerText 根本读不到「请完成验证」类文案，只能查 DOM：
+ *   - #captcha_container 可见（display 非 none、尺寸 > 0；正常页面它存在但 display:none）；
+ *   - 或任一可见的验证中心 iframe（src 命中 verifycenter/captcha 等）。
+ */
+async function hasVisibleCaptchaWidget(page) {
+  try {
+    return await page.evaluate((framePattern) => {
+      const re = new RegExp(framePattern, 'i');
+      const visible = (el) => {
+        if (!el) return false;
+        const s = window.getComputedStyle(el);
+        if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const container = document.getElementById('captcha_container');
+      if (visible(container)) return true;
+      for (const f of document.querySelectorAll('iframe')) {
+        if (re.test(f.getAttribute('src') || '') && visible(f)) return true;
+      }
+      return false;
+    }, 'verifycenter/captcha|rmc\\.bytedance\\.com/verifycenter|verify\\.zijieapi\\.com');
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
  * 等待生成图片出现且数量稳定（或达到预期张数）。
- * 返回 { count, quotaExhausted }：count 为最终生成图数量（0 = 超时未出现）；
- * quotaExhausted 表示页面出现「今日免费额度已用完」提示（count 可能为 0 或已出的部分张数）。
+ * 返回 { count, quotaExhausted, captcha }：count 为最终生成图数量（0 = 超时未出现）；
+ * quotaExhausted 表示页面出现「今日免费额度已用完」提示（count 可能为 0 或已出的部分张数）；
+ * captcha 表示页面出现验证码/人机风控（必须由人完成，调用方按 captcha_required 暂停等待人工）。
  * 任务被中止时抛出 AbortError。
  *  预期张数已知时：达到 expectedCount 即视为完成；未达标但数量长时间不增长（避免豆包只出部分图时空等）也会收手。
  *  预期张数未知时：按"数量不再增长"判断（比旧版固定 2 次轮询更保守，等待更久一些）。 */
@@ -504,8 +535,14 @@ async function waitForGeneration(page, timeoutMs, taskId, expectedCount) {
     } else {
       stablePolls = 0;
     }
+    // 风控/额度检查（只读，不点击）：验证码浮层（真实豆包风控）或文本特征出现，即交回调度器暂停等人工
+    const bodyText = await page.locator('body').innerText().catch(() => '');
+    if ((await hasVisibleCaptchaWidget(page)) || isCaptchaText(bodyText)) {
+      log('warn', '检测到验证码/人机风控，停止等待生成');
+      return { count: count > 0 ? count : 0, quotaExhausted: false, captcha: true };
+    }
     // 额度用完：没出图立即收手；已有部分图时再等 2 秒让页面稳定后按已出张数继续
-    if (await isQuotaExhausted(page)) {
+    if (isQuotaExhaustedText(bodyText)) {
       log('warn', '页面提示今日图片生成免费额度已用完');
       if (count <= 0) return { count: 0, quotaExhausted: true };
       await page.waitForTimeout(2000);
@@ -554,6 +591,13 @@ async function resumeGenerate(cmd) {
     log('warn', `切换图像生成模式失败: ${err && err.message ? err.message : String(err)}`);
   }
 
+  // 风控验证码：必须由用户在浏览器完成，直接交回调度器按 paused + captcha_required 处理
+  const resumeText = await page.locator('body').innerText().catch(() => '');
+  if ((await hasVisibleCaptchaWidget(page)) || isCaptchaText(resumeText)) {
+    log('warn', '检测到验证码/人机风控页，暂停等待人工处理');
+    return { ok: false, reason: 'captcha_required', message: '检测到验证码/人机风控，请完成验证后点击「恢复」继续。' };
+  }
+
   const url = page.url();
   const existing = await countGeneratedImages(page);
   if (existing > 0) {
@@ -568,6 +612,9 @@ async function resumeGenerate(cmd) {
     }
     const timeoutMs = cmd.generation_timeout_ms || 180000;
     const wait = await waitForGeneration(page, timeoutMs, cmd.task_id, cmd.expected_images);
+    if (wait.captcha) {
+      return { ok: false, reason: 'captcha_required', message: '检测到验证码/人机风控，请完成验证后点击「恢复」继续。' };
+    }
     if (wait.count > 0) {
       return { ok: true, state: 'already_generated', images_found: wait.count };
     }
@@ -605,6 +652,9 @@ async function resumeGenerate(cmd) {
         }
         const timeoutMs = cmd.generation_timeout_ms || 180000;
         const wait = await waitForGeneration(page, timeoutMs, cmd.task_id, cmd.expected_images);
+        if (wait.captcha) {
+          return { ok: false, reason: 'captcha_required', message: '检测到验证码/人机风控，请完成验证后点击「恢复」继续。' };
+        }
         if (wait.count > 0) {
           return { ok: true, state: 'already_generated', images_found: wait.count };
         }
@@ -743,7 +793,7 @@ async function generateImagesInner(cmd) {
   }
 
   // 验证码/人机风控检查：暂停等待人工处理（绝不自动绕过），落诊断信息
-  if (isCaptchaText(pageText)) {
+  if ((await hasVisibleCaptchaWidget(page)) || isCaptchaText(pageText)) {
     log('warn', '检测到验证码/人机风控页，暂停等待人工处理');
     await saveDiag('captcha_required');
     return { ok: false, reason: 'captcha_required' };
@@ -861,6 +911,10 @@ async function generateImagesInner(cmd) {
   // 6. 等待生成完成：img[src*=rc_gen_image] 出现且数量稳定
   const genTimeoutMs = cmd.generation_timeout_ms || 180000;
   const wait = await waitForGeneration(page, genTimeoutMs, cmd.task_id, cmd.expected_images);
+  if (wait.captcha) {
+    await saveDiag('captcha_required');
+    return { ok: false, reason: 'captcha_required', message: '检测到验证码/人机风控，请完成验证后点击「恢复」继续。' };
+  }
   if (wait.count <= 0) {
     if (wait.quotaExhausted) {
       await saveDiag('quota_exhausted');

@@ -26,6 +26,7 @@ import {
   stagingDeleteImage,
   stagingImages,
   taskCancel,
+  taskContinue,
   taskCreate,
   taskPause,
   GEN_MODEL_OPTIONS,
@@ -75,8 +76,8 @@ const BATCH_STATUS_COLORS: Record<string, string> = {
   failed: '#dc2626',
 }
 
-// 单个文件夹生成的默认轮数（打开配置面板时的初始值）
-const DEFAULT_ROUNDS = 2
+// 单个文件夹生成的默认轮数（打开配置面板与批量生成时的初始值）
+const DEFAULT_ROUNDS = 10
 
 // 组装勾选与「每组抽取张数」按项目保存在本机：离开页面/重启后保持不变，只有用户手动调整才会改变
 const SELECTED_STORAGE_PREFIX = 'folderWorkflow.selected.'
@@ -305,6 +306,18 @@ export default function FolderWorkflow({ projectId }: { projectId: number }) {
     }
   }
 
+  /** 暂停/需人工处理后点击「恢复」：继续执行当前任务（风控暂停时后端会让本轮新开对话重新开始） */
+  const resumeTask = async (folder: WorkFolder) => {
+    if (folder.active_task_id == null) return
+    try {
+      await taskContinue(folder.active_task_id)
+      setMessage(t('flow.taskResumed'))
+      await load()
+    } catch (e) {
+      notify(String(e))
+    }
+  }
+
   const cancelTask = async (folder: WorkFolder) => {
     if (folder.active_task_id == null) return
     if (!(await askConfirm(t('flow.taskCancelConfirm')))) return
@@ -338,7 +351,12 @@ export default function FolderWorkflow({ projectId }: { projectId: number }) {
       return
     }
     setExpanded(folder.relative_path)
-    setDraft(folder.profile ?? {})
+    // 多提示词：旧配置里的单条 prompt 合并进列表；列表为空时留一个输入框
+    const profile = folder.profile ?? {}
+    const prompts = [...(profile.prompts ?? []), ...(profile.prompt ? [profile.prompt] : [])]
+      .map((p) => p.trim())
+      .filter((p) => p !== '')
+    setDraft({ ...profile, prompt: null, prompts: prompts.length > 0 ? prompts : [''] })
     setRounds(String(DEFAULT_ROUNDS))
     setAccountId('')
   }
@@ -612,6 +630,7 @@ export default function FolderWorkflow({ projectId }: { projectId: number }) {
                   onSave={() => saveProfile(folder)}
                   onGenerate={() => startGenerate(folder)}
                   onPause={() => pauseTask(folder)}
+                  onResume={() => resumeTask(folder)}
                   onCancel={() => cancelTask(folder)}
                 />
               ))}
@@ -870,6 +889,7 @@ interface FolderRowProps {
   onSave: () => void
   onGenerate: () => void
   onPause: () => void
+  onResume: () => void
   onCancel: () => void
 }
 
@@ -889,12 +909,24 @@ function FolderRow({
   onSave,
   onGenerate,
   onPause,
+  onResume,
   onCancel,
 }: FolderRowProps) {
   const { t } = useI18n()
   const generating = folder.active_task_id != null
+  // 暂停 / 需人工处理（含豆包风控验证码）的任务可点击「恢复」继续
+  const taskStatus = folder.active_task_status ?? ''
+  const resumable =
+    generating && (taskStatus === 'paused' || taskStatus === 'needs_manual_intervention' || taskStatus === 'waiting_confirmation')
   const cell: React.CSSProperties = { padding: '10px 12px', fontSize: '13px' }
   const smallSelect: React.CSSProperties = { ...btnStyle, marginLeft: '6px' }
+  const prompts = draft.prompts ?? []
+  const setPrompts = (next: string[]) => onDraftChange({ ...draft, prompts: next })
+  const updatePrompt = (index: number, value: string) => {
+    setPrompts(prompts.map((p, i) => (i === index ? value : p)))
+  }
+  const addPrompt = () => setPrompts([...prompts, ''])
+  const removePrompt = (index: number) => setPrompts(prompts.filter((_, i) => i !== index))
 
   return (
     <>
@@ -913,7 +945,13 @@ function FolderRow({
         </td>
         <td style={cell}>
           {generating ? (
-            <span style={{ color: '#d97706', fontSize: '12px' }}>{t('flow.generating')}</span>
+            resumable ? (
+              <span style={{ color: '#b91c1c', fontSize: '12px' }}>
+                {taskStatus === 'needs_manual_intervention' ? t('flow.needManualStatus') : t('flow.pausedStatus')}
+              </span>
+            ) : (
+              <span style={{ color: '#d97706', fontSize: '12px' }}>{t('flow.generating')}</span>
+            )
           ) : (
             <span style={{ color: '#9ca3af', fontSize: '12px' }}>-</span>
           )}
@@ -922,7 +960,13 @@ function FolderRow({
           <button onClick={onToggle} style={btnStyle} disabled={!folder.in_references}>
             {t('flow.generate')}
           </button>
-          {generating && (
+          {generating && resumable && (
+            <>
+              <button onClick={onResume} style={primaryStyle}>{t('flow.resumeTask')}</button>
+              <button onClick={onCancel} style={{ ...btnStyle, color: '#b91c1c', borderColor: '#fecaca' }}>{t('flow.cancelTask')}</button>
+            </>
+          )}
+          {generating && !resumable && (
             <>
               <button onClick={onPause} style={btnStyle}>{t('flow.pauseTask')}</button>
               <button onClick={onCancel} style={{ ...btnStyle, color: '#b91c1c', borderColor: '#fecaca' }}>{t('flow.cancelTask')}</button>
@@ -935,14 +979,39 @@ function FolderRow({
           <td colSpan={6} style={{ padding: '16px 20px' }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', maxWidth: '900px' }}>
               <div>
-                <div style={{ fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>{t('flow.prompt')}</div>
-                <textarea
-                  rows={6}
-                  value={draft.prompt ?? ''}
-                  placeholder={t('flow.promptPlaceholder')}
-                  onChange={(e) => onDraftChange({ ...draft, prompt: e.target.value })}
-                  style={{ width: '100%', padding: '10px', border: '1px solid #d1d5db', borderRadius: '6px', fontFamily: 'monospace', fontSize: '13px', boxSizing: 'border-box' }}
-                />
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '4px' }}>
+                  <div style={{ fontSize: '12px', fontWeight: 600 }}>
+                    {t('flow.prompt')}
+                    <span style={{ marginLeft: '8px', fontWeight: 400, color: '#6b7280' }}>
+                      {t('flow.promptMultiHint')}
+                    </span>
+                  </div>
+                  <button onClick={addPrompt} style={{ ...btnStyle, padding: '2px 10px', fontSize: '12px', whiteSpace: 'nowrap' }}>
+                    {t('flow.addPrompt')}
+                  </button>
+                </div>
+                {prompts.length === 0 && (
+                  <div style={{ fontSize: '12px', color: '#9ca3af', padding: '6px 0' }}>{t('flow.promptPlaceholder')}</div>
+                )}
+                {prompts.map((value, index) => (
+                  <div key={index} style={{ display: 'flex', gap: '8px', alignItems: 'flex-start', marginBottom: '8px' }}>
+                    <span style={{ fontSize: '12px', color: '#6b7280', minWidth: '20px', paddingTop: '10px' }}>{index + 1}</span>
+                    <textarea
+                      rows={4}
+                      value={value}
+                      placeholder={t('flow.promptPlaceholder')}
+                      onChange={(e) => updatePrompt(index, e.target.value)}
+                      style={{ flex: 1, padding: '10px', border: '1px solid #d1d5db', borderRadius: '6px', fontFamily: 'monospace', fontSize: '13px', boxSizing: 'border-box' }}
+                    />
+                    <button
+                      onClick={() => removePrompt(index)}
+                      title={t('flow.removePrompt')}
+                      style={{ ...btnStyle, padding: '2px 10px', fontSize: '12px', color: '#b91c1c', borderColor: '#fecaca', marginTop: '8px' }}
+                    >
+                      {t('flow.removePrompt')}
+                    </button>
+                  </div>
+                ))}
               </div>
               <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'flex-end' }}>
                 <label style={{ fontSize: '13px' }}>

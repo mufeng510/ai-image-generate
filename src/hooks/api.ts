@@ -580,6 +580,8 @@ export async function livePhotoProbe(): Promise<{ cli: string; output_dir: strin
 
 export interface FolderProfile {
   prompt?: string | null
+  /** 该文件夹的提示词列表：每轮生成随机抽取一条；为空则用项目 prompt.txt */
+  prompts?: string[] | null
   model?: string | null
   ratio?: string | null
   style?: string | null
@@ -596,6 +598,7 @@ export interface WorkFolder {
   library_count: number
   profile: FolderProfile
   active_task_id?: number | null
+  active_task_status?: string | null
 }
 
 export interface StagingImage {

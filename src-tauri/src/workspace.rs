@@ -5,7 +5,8 @@
  *
  * 规则（详见 docs/FOLDER_WORKFLOW.md）：
  *   - references/ 只读：任何产物都写到 output/ 下；
- *   - 生成按参考文件夹进行，每个文件夹有自己的提示词/参数（项目根 folder_profiles.json）；
+ *   - 生成按参考文件夹进行，每个文件夹有自己的提示词列表/参数（项目根 folder_profiles.json）；
+ *     提示词可配多条，每轮生成随机抽取一条（列表为空则用项目 prompt.txt）；
  *     只支持 references 子目录，根目录图片不参与任何流程；
  *   - 一轮生成的结果落在 output/待筛选/<文件夹>/，筛选后整体移动到 output/成片库/<文件夹>/；
  *   - 组装时按文件夹顺序轮转取图，移动到 output/_livephoto/<项目名-MMDD-hhmm>/，
@@ -34,8 +35,12 @@ pub(crate) const PROFILES_FILE: &str = "folder_profiles.json";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct FolderProfile {
-    #[serde(default)]
+    /// 旧版单条提示词：只为兼容历史 folder_profiles.json，读取时已合并进 `prompts`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// 该文件夹的提示词列表：每轮生成随机抽取一条；为空则回退到项目 prompt.txt
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompts: Vec<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -72,13 +77,72 @@ impl Default for ProfilesFile {
 }
 
 /// 读取项目根 folder_profiles.json；缺失或损坏时返回空配置（不覆盖用户文件）。
+/// 旧版 `prompt` 字段在这里合并进 `prompts`，下游只认提示词列表。
 fn load_profiles(root: &Path) -> ProfilesFile {
     let path = root.join(PROFILES_FILE);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(_) => return ProfilesFile::default(),
     };
-    serde_json::from_str::<ProfilesFile>(&text).unwrap_or_default()
+    let mut file = serde_json::from_str::<ProfilesFile>(&text).unwrap_or_default();
+    for profile in file.folders.values_mut() {
+        profile.prompts = merged_prompts(profile.prompts.clone(), profile.prompt.as_deref());
+        profile.prompt = None;
+    }
+    file
+}
+
+/// 规范化提示词列表：逐条去首尾空白、丢掉空条目、去重（保留首次出现顺序）。
+fn normalize_prompts(list: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in list {
+        let text = item.trim().to_string();
+        if text.is_empty() || out.contains(&text) {
+            continue;
+        }
+        out.push(text);
+    }
+    out
+}
+
+/// 合并旧版单条提示词：列表为空时用 legacy 兜底，最后整体规范化。
+fn merged_prompts(list: Vec<String>, legacy: Option<&str>) -> Vec<String> {
+    let mut all = list;
+    if let Some(text) = legacy {
+        all.push(text.to_string());
+    }
+    normalize_prompts(all)
+}
+
+/// 文件夹当前可用的提示词列表（空表示回退到项目 prompt.txt）。
+pub(crate) fn profile_prompts(profile: &FolderProfile) -> Vec<String> {
+    merged_prompts(profile.prompts.clone(), profile.prompt.as_deref())
+}
+
+/// 每轮随机抽取一条提示词；没有可用提示词时返回 None（由调用方回退项目提示词）。
+pub(crate) fn pick_folder_prompt(profile: &FolderProfile) -> Option<String> {
+    let list = profile_prompts(profile);
+    if list.is_empty() {
+        return None;
+    }
+    let index = random_index(list.len());
+    list.get(index).cloned()
+}
+
+/// 轻量随机数（不引入额外依赖）：用纳秒时间戳做种子的 splitmix64。
+fn random_index(len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ ((len as u64) << 32);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^= x >> 31;
+    (x % len as u64) as usize
 }
 
 fn save_profiles(root: &Path, file: &ProfilesFile) -> Result<(), String> {
@@ -273,13 +337,14 @@ pub struct WorkFolder {
     pub library_count: i64,
     pub profile: FolderProfile,
     pub active_task_id: Option<i64>,
+    pub active_task_status: Option<String>,
 }
 
-fn active_task_for_folder(conn: &rusqlite::Connection, rel: &str) -> Option<i64> {
+fn active_task_for_folder(conn: &rusqlite::Connection, rel: &str) -> Option<(i64, String)> {
     conn.query_row(
-        "SELECT id FROM tasks WHERE folder_path = ?1 AND status NOT IN ('completed','failed','cancelled') ORDER BY id DESC LIMIT 1",
+        "SELECT id, status FROM tasks WHERE folder_path = ?1 AND status NOT IN ('completed','failed','cancelled') ORDER BY id DESC LIMIT 1",
         [rel],
-        |r| r.get::<_, i64>(0),
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
     )
     .ok()
 }
@@ -342,6 +407,7 @@ pub async fn project_work_folders(project_id: i64) -> Result<Vec<WorkFolder>, St
                 library_count: 0,
                 profile: FolderProfile::default(),
                 active_task_id: None,
+                active_task_status: None,
             },
         );
     }
@@ -355,6 +421,7 @@ pub async fn project_work_folders(project_id: i64) -> Result<Vec<WorkFolder>, St
             library_count: 0,
             profile: FolderProfile::default(),
             active_task_id: None,
+            active_task_status: None,
         });
         entry.library_count = images;
     }
@@ -366,9 +433,11 @@ pub async fn project_work_folders(project_id: i64) -> Result<Vec<WorkFolder>, St
         item.staging_count = count_recursive_images(&output_dir(&root, STAGING_DIR, &item.relative_path));
         // 成片库只认该文件夹自己的直接图片（完成移动时是扁平的）
         item.library_count = item.library_count.max(direct_images(&output_dir(&root, LIBRARY_DIR, &item.relative_path)).len() as i64);
-        item.active_task_id = conn
+        let active = conn
             .as_ref()
             .and_then(|c| active_task_for_folder(c, &item.relative_path));
+        item.active_task_id = active.as_ref().map(|(id, _)| *id);
+        item.active_task_status = active.map(|(_, status)| status);
     }
     out.sort_by_key(|f| folder_sort_key(&f.relative_path));
     Ok(out)
@@ -401,10 +470,9 @@ pub async fn folder_profile_set(
     }
 
     let mut cleaned = profile;
-    cleaned.prompt = cleaned
-        .prompt
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    // 一个文件夹可以有多个提示词，每轮随机抽取一条；旧版单条 prompt 合并进列表后清空
+    cleaned.prompts = merged_prompts(std::mem::take(&mut cleaned.prompts), cleaned.prompt.as_deref());
+    cleaned.prompt = None;
     let gen = validate_gen_params(&crate::models::GenParams {
         model: cleaned.model.clone(),
         ratio: cleaned.ratio.clone(),
@@ -615,7 +683,7 @@ pub(crate) fn staging_complete_impl(
     rel: &str,
     conn: &rusqlite::Connection,
 ) -> Result<StagingCompleteResult, String> {
-    if let Some(task_id) = active_task_for_folder(conn, rel) {
+    if let Some((task_id, _)) = active_task_for_folder(conn, rel) {
         return Err(format!("该文件夹还有任务在执行（#{}），请等待完成后再点「完成」", task_id));
     }
     let base = staging_base(root, rel);
@@ -843,10 +911,10 @@ pub(crate) fn migrate_folder_data_impl(
     if !refs.join(rel_to_path(&to)).is_dir() {
         return Err(format!("目标参考文件夹不存在：{}", to));
     }
-    if let Some(task_id) = active_task_for_folder(conn, &from) {
+    if let Some((task_id, _)) = active_task_for_folder(conn, &from) {
         return Err(format!("旧文件夹还有任务在执行（#{}），请等待完成", task_id));
     }
-    if let Some(task_id) = active_task_for_folder(conn, &to) {
+    if let Some((task_id, _)) = active_task_for_folder(conn, &to) {
         return Err(format!("目标文件夹还有任务在执行（#{}），请等待完成", task_id));
     }
 
@@ -865,8 +933,8 @@ pub(crate) fn migrate_folder_data_impl(
     let mut profiles = load_profiles(root);
     if let Some(old) = profiles.folders.remove(&from) {
         let entry = profiles.folders.entry(to.clone()).or_default();
-        if entry.prompt.is_none() {
-            entry.prompt = old.prompt;
+        if entry.prompts.is_empty() {
+            entry.prompts = profile_prompts(&old);
         }
         if entry.model.is_none() {
             entry.model = old.model;
@@ -1514,7 +1582,7 @@ mod tests {
         file.folders.insert(
             "1-主图".to_string(),
             FolderProfile {
-                prompt: Some("主图提示词".to_string()),
+                prompts: vec!["主图提示词A".to_string(), "主图提示词B".to_string()],
                 model: Some("Seedream 4.5".to_string()),
                 reference_count: Some(3),
                 ..Default::default()
@@ -1522,12 +1590,53 @@ mod tests {
         );
         save_profiles(&root, &file).unwrap();
         let loaded = load_profiles(&root);
-        assert_eq!(loaded.folders.get("1-主图").unwrap().prompt.as_deref(), Some("主图提示词"));
-        assert_eq!(loaded.folders.get("1-主图").unwrap().reference_count, Some(3));
+        let profile = loaded.folders.get("1-主图").unwrap();
+        assert_eq!(profile.prompts, vec!["主图提示词A".to_string(), "主图提示词B".to_string()]);
+        assert_eq!(profile.reference_count, Some(3));
 
         std::fs::write(root.join(PROFILES_FILE), b"{ not json").unwrap();
         assert!(load_profiles(&root).folders.is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_single_prompt_is_merged_into_prompt_list() {
+        let root = temp_root("legacy-prompt");
+        // 历史版本只写 prompt 字段
+        std::fs::write(
+            root.join(PROFILES_FILE),
+            r#"{"version":1,"folders":{"1-主图":{"prompt":"  旧提示词  "}}}"#.as_bytes(),
+        )
+        .unwrap();
+        let loaded = load_profiles(&root);
+        let profile = loaded.folders.get("1-主图").unwrap();
+        assert_eq!(profile.prompt, None, "旧字段读取后清空");
+        assert_eq!(profile.prompts, vec!["旧提示词".to_string()]);
+
+        // 再保存一次也不会把旧字段写回文件
+        save_profiles(&root, &loaded).unwrap();
+        let text = std::fs::read_to_string(root.join(PROFILES_FILE)).unwrap();
+        assert!(!text.contains("\"prompt\""), "旧字段不再落盘：{}", text);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prompt_list_is_trimmed_deduped_and_random_pick_stays_in_list() {
+        let profile = FolderProfile {
+            prompts: vec![
+                "  甲  ".to_string(),
+                "".to_string(),
+                "乙".to_string(),
+                "甲".to_string(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(profile_prompts(&profile), vec!["甲".to_string(), "乙".to_string()]);
+        for _ in 0..50 {
+            let picked = pick_folder_prompt(&profile).expect("应能抽到提示词");
+            assert!(picked == "甲" || picked == "乙", "抽出意外值：{}", picked);
+        }
+        assert_eq!(pick_folder_prompt(&FolderProfile::default()), None);
     }
 
     #[test]

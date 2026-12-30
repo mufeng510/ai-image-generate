@@ -8,7 +8,7 @@
 'use strict';
 
 const assert = require('assert');
-const { isCaptchaText, isQuotaExhaustedText } = require('./detectors');
+const { isCaptchaText, isCaptchaFrameSrc, isQuotaExhaustedText } = require('./detectors');
 
 let passed = 0;
 let failed = 0;
@@ -67,6 +67,26 @@ for (const sample of NORMAL_CASES) {
         assert.strictEqual(isCaptchaText(sample), false);
     });
 }
+
+console.log('\n真实风控验证码 iframe 特征用例（跨域 iframe，正文读不到文案）：');
+
+test('命中字节验证中心 iframe：verifycenter/captcha', () => {
+    assert.strictEqual(
+        isCaptchaFrameSrc('https://rmc.bytedance.com/verifycenter/captcha/v2?from=iframe&fp=verify_x&verify_scene=doubao_message_web'),
+        true
+    );
+});
+test('命中字节验证中心域名：rmc.bytedance.com/verifycenter', () => {
+    assert.strictEqual(isCaptchaFrameSrc('https://rmc.bytedance.com/verifycenter/other'), true);
+});
+test('命中 verify.zijieapi.com', () => {
+    assert.strictEqual(isCaptchaFrameSrc('https://verify.zijieapi.com/captcha'), true);
+});
+test('不误判普通 iframe（空白/广告/视频）', () => {
+    assert.strictEqual(isCaptchaFrameSrc(''), false);
+    assert.strictEqual(isCaptchaFrameSrc('https://www.doubao.com/ads/frame'), false);
+    assert.strictEqual(isCaptchaFrameSrc(null), false);
+});
 
 console.log('\n生图额度用完检测用例：');
 
